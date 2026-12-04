@@ -45,7 +45,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onboardingWindow.show(startStep: .permission)
         } else {
             showNotch()
+            // Only offer leftovers when onboarding isn't competing for attention; otherwise next launch.
+            DispatchQueue.main.async { [coordinator] in
+                coordinator.offerLeftoverSessions()
+            }
         }
+    }
+
+    /// #5: quitting during a capture asks first, then runs the normal stop path so pending slides are
+    /// written; they are offered for review on the next launch.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard coordinator.hasActiveCapture else { return .terminateNow }
+
+        let l10n = LocalizationManager.shared
+        let alert = NSAlert()
+        alert.messageText = l10n.t("quit.capturing.title")
+        alert.informativeText = l10n.t("quit.capturing.body")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: l10n.t("quit.capturing.confirm"))
+        alert.addButton(withTitle: l10n.t("button.cancel"))
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+
+        Task { [coordinator] in
+            await coordinator.stopCapture(reason: .appTerminating)
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -84,7 +111,7 @@ struct MenuBarView: View {
         Button(coordinator.appState.isCapturing ? l10n.t("menu.stopCapture") : l10n.t("menu.startCapture")) {
             coordinator.toggleCapture()
         }
-        .disabled(!coordinator.appState.isZoomRunning)
+        .disabled(!coordinator.appState.isCapturing && !coordinator.appState.isZoomRunning)
 
         Divider()
 

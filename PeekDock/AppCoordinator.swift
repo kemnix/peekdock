@@ -8,31 +8,51 @@ private let logger = Logger(subsystem: "dev.kemnix.peekdock", category: "Coordin
 @MainActor
 @Observable
 final class AppCoordinator {
+    /// Why a capture ended. Every way a capture can end goes through `stopCapture(reason:)` (#5).
+    enum StopReason {
+        case user
+        case zoomQuit
+        case streamError(any Error)
+        case startFailed(any Error)
+        case appTerminating
+    }
+
     let appState = AppState()
 
     private let zoomMonitor: ZoomMonitor
     private let captureManager: ScreenCaptureManager
-    private let diffEngine = DiffEngine()
-    private let storage = CaptureStorage()
     private let regionSelector = RegionSelectorWindowController()
     private let reviewWindow = ReviewWindowController()
+
+    /// The running capture, if any. Cleared as soon as a stop begins.
+    private var session: CaptureSession?
+    /// Incremented for every new capture; callbacks carrying an older value are ignored (#6).
+    private var generation = 0
+    /// The stop currently in progress (stream stop → pending saves → end session → review).
+    private var stopTask: Task<Void, Never>?
+    /// Leftover sessions from earlier runs that are still to be offered for review.
+    private var pendingRecovery: [URL] = []
 
     init() {
         let state = appState
         self.zoomMonitor = ZoomMonitor(appState: state)
         self.captureManager = ScreenCaptureManager(appState: state)
-    }
-
-    func start() {
-        zoomMonitor.start()
-        Task {
-            await captureManager.checkPermission()
+        zoomMonitor.onZoomTerminated = { [weak self] in
+            self?.handleZoomTerminated()
         }
     }
 
+    func start() {
+        captureManager.checkPermission()
+        zoomMonitor.start()
+    }
+
+    /// True while a capture is running or still being finalized.
+    var hasActiveCapture: Bool { session != nil || stopTask != nil }
+
     func toggleCapture() {
-        if appState.isCapturing {
-            stopCapture()
+        if session != nil {
+            Task { await stopCapture(reason: .user) }
         } else {
             beginRegionSelection()
         }
@@ -41,157 +61,274 @@ final class AppCoordinator {
     // MARK: - Region Selection
 
     private func beginRegionSelection() {
+        guard !appState.isSelectingRegion, stopTask == nil else { return }
+        guard !reviewWindow.isOpen else {
+            // #3: one session at a time; finish the open review first.
+            appState.notice = .reviewOpen
+            return
+        }
         guard appState.isZoomRunning else {
-            appState.statusMessage = LocalizationManager.shared.t("status.zoomNotRunning")
+            appState.notice = .zoomNotRunning
             return
         }
         guard appState.hasScreenCapturePermission else {
-            appState.statusMessage = LocalizationManager.shared.t("status.permissionRequired")
+            appState.notice = .permissionRequired
             return
         }
 
+        appState.notice = nil
         appState.isSelectingRegion = true
-        appState.statusMessage = LocalizationManager.shared.t("status.selectArea")
 
         Task {
             do {
                 let snapshot = try await captureManager.takeZoomSnapshot()
-                regionSelector.show(
-                    snapshot: snapshot,
-                    onConfirm: { [weak self] region in
-                        Task { @MainActor in
-                            self?.onRegionSelected(region)
-                        }
-                    },
-                    onCancel: { [weak self] in
-                        Task { @MainActor in
-                            self?.onRegionCancelled()
-                        }
-                    }
-                )
+                guard appState.isSelectingRegion else { return } // cancelled meanwhile (Zoom quit)
+                presentRegionSelector(snapshot: snapshot)
             } catch {
                 logger.error("Failed to take snapshot: \(error.localizedDescription)")
                 appState.isSelectingRegion = false
-                appState.statusMessage = LocalizationManager.shared.t("status.snapshotFailed", error.localizedDescription)
+                appState.notice = .snapshotFailed(error)
             }
         }
     }
 
-    private func onRegionSelected(_ region: CGRect) {
-        appState.isSelectingRegion = false
-        appState.captureRegion = region
-        captureManager.cropRegion = region
-        startCapture()
-    }
-
-    private func onRegionCancelled() {
-        appState.isSelectingRegion = false
-        appState.statusMessage = appState.isZoomRunning ? LocalizationManager.shared.t("status.zoomActive") : LocalizationManager.shared.t("status.waitingForZoom")
-    }
-
-    // MARK: - Capture
-
-    private func startCapture() {
-        appState.isCapturing = true
-        appState.statusMessage = LocalizationManager.shared.t("status.capturing")
-        diffEngine.reset()
-
-        // Create session directory on main thread (it's fast I/O)
-        do {
-            let sessionPath = try storage.startSession()
-            appState.sessionDirectory = sessionPath
-            appState.captureCount = 0
-        } catch {
-            logger.error("Failed to create session: \(error.localizedDescription)")
-            appState.isCapturing = false
-            appState.statusMessage = LocalizationManager.shared.t("status.sessionFailed")
-            return
-        }
-
-        Task {
-            do {
-                try await captureManager.startCapture { [weak self] image in
-                    self?.handleFrame(image)
-                }
-            } catch {
-                logger.error("Failed to start capture: \(error.localizedDescription)")
-                await MainActor.run {
-                    self.appState.isCapturing = false
-                    self.appState.statusMessage = LocalizationManager.shared.t("status.captureFailed", error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    func stopCapture() {
-        appState.isCapturing = false
-        appState.statusMessage = appState.isZoomRunning ? LocalizationManager.shared.t("status.zoomActive") : LocalizationManager.shared.t("status.waitingForZoom")
-
-        let sessionDir = appState.sessionDirectory
-        let slideCount = appState.captureCount
-
-        Task {
-            await captureManager.stopCapture()
-        }
-
-        storage.endSession()
-
-        // Show review window if we have slides
-        if let sessionDir = sessionDir, slideCount > 0 {
-            showReview(sessionDirectory: sessionDir)
-        }
-    }
-
-    private func showReview(sessionDirectory: String) {
-        let sessionURL = URL(fileURLWithPath: sessionDirectory)
-        reviewWindow.show(
-            sessionDirectory: sessionURL,
-            onExport: { [weak self] options in
-                try await self?.export(options: options, sessionDirectory: sessionDirectory)
+    private func presentRegionSelector(snapshot: NSImage) {
+        regionSelector.show(
+            snapshot: snapshot,
+            onConfirm: { [weak self] region in
+                Task { @MainActor in self?.onRegionSelected(region) }
             },
-            onDiscard: { [weak self] in
-                self?.storage.cleanupSession(at: sessionDirectory)
+            onCancel: { [weak self] in
+                Task { @MainActor in self?.onRegionCancelled() }
             }
         )
     }
 
-    private func export(options: ReviewExportOptions, sessionDirectory: String) async throws {
+    private func onRegionSelected(_ region: CGRect) {
+        guard appState.isSelectingRegion else { return }
+        appState.isSelectingRegion = false
+        startCapture(cropRegion: region)
+    }
+
+    private func onRegionCancelled() {
+        appState.isSelectingRegion = false
+        appState.notice = nil
+    }
+
+    // MARK: - Capture
+
+    private func startCapture(cropRegion: CGRect?) {
+        guard session == nil, stopTask == nil, !reviewWindow.isOpen else { return }
+
+        generation += 1
+        let token = generation
+
+        let newSession: CaptureSession
+        do {
+            newSession = try captureManager.makeSession(
+                cropRegion: cropRegion,
+                onSlideSaved: { [weak self] count, image in
+                    // Called on the pipeline queue; hop to main in order.
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.slideSaved(count: count, image: image, token: token)
+                        }
+                    }
+                },
+                onStreamStopped: { [weak self] error in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.streamStopped(with: error, token: token)
+                        }
+                    }
+                }
+            )
+        } catch {
+            appState.notice = .captureFailed(error)
+            return
+        }
+
+        session = newSession
+        appState.notice = nil
+        appState.captureCount = 0
+        appState.lastCaptureTime = nil
+        appState.lastCapturedImage = nil
+        appState.isCapturing = true
+
+        Task {
+            do {
+                _ = try await newSession.start()
+            } catch is CancellationError {
+                // Stopped while starting; the stop path already handles cleanup.
+            } catch {
+                logger.error("Failed to start capture: \(error.localizedDescription)")
+                guard token == generation else { return }
+                await stopCapture(reason: .startFailed(error))
+            }
+        }
+    }
+
+    /// The single stop path: stop the stream → write pending saves → end the session →
+    /// show the review (or delete the empty session). Safe to call repeatedly and from any trigger.
+    func stopCapture(reason: StopReason) async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
+        guard let session else { return }
+
+        self.session = nil
+        generation += 1 // invalidate callbacks from the stopped session
+        appState.isCapturing = false
+        appState.isFinishingCapture = true
+
+        let task = Task {
+            let result = await session.stop()
+            finishStop(result: result, reason: reason)
+        }
+        stopTask = task
+        await task.value
+        stopTask = nil
+    }
+
+    private func finishStop(result: CaptureSessionResult?, reason: StopReason) {
+        appState.isFinishingCapture = false
+        let slideCount = result?.slideCount ?? 0
+
+        switch reason {
+        case .user: appState.notice = slideCount == 0 ? .noSlidesCaptured : nil
+        case .zoomQuit: appState.notice = .stoppedZoomQuit
+        case .streamError(let error): appState.notice = .streamStopped(error)
+        case .startFailed(let error): appState.notice = .captureFailed(error)
+        case .appTerminating: appState.notice = nil
+        }
+
+        guard let result, result.slideCount > 0 else { return } // empty session directory is already removed
+
+        if case .appTerminating = reason {
+            // Kept on disk; offered for review on next launch.
+            return
+        }
+        guard !reviewWindow.isOpen else {
+            // Never replace an open review; this session will be offered on next launch.
+            logger.info("Review already open; keeping \(result.directory.path) for later")
+            return
+        }
+        showReview(sessionDirectory: result.directory)
+    }
+
+    private func slideSaved(count: Int, image: CGImage, token: Int) {
+        guard token == generation, session != nil else { return }
+        appState.captureCount = count
+        appState.lastCaptureTime = Date()
+        appState.lastCapturedImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private func streamStopped(with error: any Error, token: Int) {
+        guard token == generation, session != nil else { return }
+        Task { await stopCapture(reason: .streamError(error)) }
+    }
+
+    private func handleZoomTerminated() {
+        if appState.isSelectingRegion {
+            regionSelector.close()
+            appState.isSelectingRegion = false
+        }
+        if session != nil {
+            Task { await stopCapture(reason: .zoomQuit) }
+        }
+    }
+
+    // MARK: - Review
+
+    private func showReview(sessionDirectory: URL) {
+        reviewWindow.show(
+            sessionDirectory: sessionDirectory,
+            onExport: { [weak self] options in
+                try await self?.export(options: options, sessionDirectory: sessionDirectory)
+            },
+            onDiscard: { [weak self] in
+                CaptureStorage.removeSession(at: sessionDirectory)
+                self?.appState.notice = nil
+                self?.reviewDidFinish()
+            }
+        )
+    }
+
+    private func export(options: ReviewExportOptions, sessionDirectory: URL) async throws {
         do {
             try await Task.detached(priority: .userInitiated) {
                 try PdfExporter.export(slides: options.slides, format: options.format, destination: options.destination)
             }.value
-            appState.statusMessage = LocalizationManager.shared.t("status.exportCompleted")
-            storage.cleanupSession(at: sessionDirectory)
+            appState.notice = .exportCompleted
+            CaptureStorage.removeSession(at: sessionDirectory)
+            reviewDidFinish()
         } catch {
             logger.error("Export failed: \(error.localizedDescription)")
-            appState.statusMessage = LocalizationManager.shared.t("status.exportFailed", error.localizedDescription)
+            appState.notice = .exportFailed(error)
             throw error
         }
     }
 
-    private func hideReviewWindow() {
-        reviewWindow.close()
+    /// After a review is closed, continue offering leftover sessions (if any remain from launch).
+    private func reviewDidFinish() {
+        guard !pendingRecovery.isEmpty else { return }
+        Task {
+            // Let the review window finish closing first.
+            try? await Task.sleep(for: .milliseconds(300))
+            offerNextLeftoverSession()
+        }
     }
 
-    // MARK: - Frame Handling (called from background thread)
+    // MARK: - Leftover sessions (#5)
 
-    private nonisolated func handleFrame(_ image: CGImage) {
-        if diffEngine.detectChange(in: image) {
-            do {
-                _ = try storage.save(image: image)
-                // Create thumbnail for preview
-                let thumb = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    Task { @MainActor in
-                        self.appState.captureCount = self.storage.currentSlideCount
-                        self.appState.lastCaptureTime = Date()
-                        self.appState.lastCapturedImage = thumb
-                    }
-                }
-            } catch {
-                logger.error("Failed to save capture: \(error.localizedDescription)")
+    /// Looks for sessions left behind by an earlier run (quit or crash during capture or review),
+    /// deletes empty ones and offers to review or delete the rest, newest first.
+    func offerLeftoverSessions() {
+        guard session == nil, stopTask == nil else { return }
+        pendingRecovery = CaptureStorage.leftoverSessions().filter { dir in
+            if CaptureStorage.slideCount(in: dir) == 0 {
+                CaptureStorage.removeSession(at: dir)
+                return false
             }
+            return true
+        }
+        offerNextLeftoverSession()
+    }
+
+    private func offerNextLeftoverSession() {
+        guard session == nil, stopTask == nil, !reviewWindow.isOpen else { return }
+        guard !pendingRecovery.isEmpty else { return }
+        let dir = pendingRecovery.removeFirst()
+        let count = CaptureStorage.slideCount(in: dir)
+        guard count > 0 else {
+            if FileManager.default.fileExists(atPath: dir.path) { CaptureStorage.removeSession(at: dir) }
+            offerNextLeftoverSession()
+            return
+        }
+
+        let l10n = LocalizationManager.shared
+        let created = (try? dir.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+        let dateText = created.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(l10n.locale))
+
+        let alert = NSAlert()
+        alert.messageText = l10n.t("recovery.title")
+        alert.informativeText = l10n.t("recovery.body", count, dateText)
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: l10n.t("recovery.review"))
+        let deleteButton = alert.addButton(withTitle: l10n.t("recovery.delete"))
+        deleteButton.hasDestructiveAction = true
+        alert.addButton(withTitle: l10n.t("recovery.later"))
+
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            showReview(sessionDirectory: dir)
+        case .alertSecondButtonReturn:
+            CaptureStorage.removeSession(at: dir)
+            offerNextLeftoverSession()
+        default:
+            pendingRecovery = []
         }
     }
 }
