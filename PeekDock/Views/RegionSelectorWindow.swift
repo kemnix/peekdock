@@ -6,7 +6,7 @@ final class RegionSelectorWindowController {
     private var hasResolved = false
 
     @MainActor func show(snapshot: NSImage, onConfirm: @escaping (CGRect) -> Void, onCancel: @escaping () -> Void) {
-        guard let screen = Self.preferredScreen() else { return }
+        guard let screen = NSScreen.preferredForNewWindow else { return }
 
         hasResolved = false
 
@@ -40,7 +40,7 @@ final class RegionSelectorWindowController {
             defer: false
         )
 
-        window.title = LocalizationManager.shared.t("region.window.title")
+        window.bindLocalizedTitle("region.window.title")
         window.level = .floating
         window.isReleasedWhenClosed = false
         window.contentView = hostingView
@@ -74,14 +74,6 @@ final class RegionSelectorWindowController {
         window?.orderOut(nil)
         window?.contentView = nil
         window = nil
-    }
-
-    /// Screen under the mouse pointer, falling back to the key screen, then the menu-bar screen.
-    @MainActor private static func preferredScreen() -> NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
     }
 
     private func computeWindowRect(for snapshotSize: CGSize, on screen: NSScreen) -> NSRect {

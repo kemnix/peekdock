@@ -42,7 +42,7 @@ enum PdfExporter {
 
         do {
             for (index, slide) in slides.enumerated() {
-                let fileName = String(format: "slide_%03d.png", index + 1)
+                let fileName = String(format: "slide_%03ld.png", index + 1)
                 try fileManager.copyItem(at: slide.originalPath, to: folderURL.appendingPathComponent(fileName))
             }
         } catch {

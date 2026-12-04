@@ -47,14 +47,16 @@ final class ScreenCaptureManager {
     func makeSession(
         cropRegion: CGRect?,
         onSlideSaved: @escaping @Sendable (Int, CGImage) -> Void,
-        onStreamStopped: @escaping @Sendable (Error) -> Void
+        onStreamStopped: @escaping @Sendable (Error) -> Void,
+        onWindowClosed: @escaping @MainActor () -> Void
     ) throws -> CaptureSession {
         guard let windowID = snapshotWindowID else { throw CaptureError.zoomWindowNotFound }
         return CaptureSession(
             windowID: windowID,
             cropRegion: cropRegion,
             onSlideSaved: onSlideSaved,
-            onStreamStopped: onStreamStopped
+            onStreamStopped: onStreamStopped,
+            onWindowClosed: onWindowClosed
         )
     }
 }
@@ -67,6 +69,7 @@ final class CaptureSession {
     private let windowID: CGWindowID
     private let pipeline: CapturePipeline
     private let output: StreamOutput
+    private let onWindowClosed: @MainActor () -> Void
 
     private var stream: SCStream?
     private var isStreamRunning = false
@@ -83,9 +86,11 @@ final class CaptureSession {
         windowID: CGWindowID,
         cropRegion: CGRect?,
         onSlideSaved: @escaping @Sendable (Int, CGImage) -> Void,
-        onStreamStopped: @escaping @Sendable (Error) -> Void
+        onStreamStopped: @escaping @Sendable (Error) -> Void,
+        onWindowClosed: @escaping @MainActor () -> Void
     ) {
         self.windowID = windowID
+        self.onWindowClosed = onWindowClosed
         let pipeline = CapturePipeline(onSlideSaved: onSlideSaved)
         self.pipeline = pipeline
         self.output = StreamOutput(pipeline: pipeline, cropRegion: cropRegion, onStop: onStreamStopped)
@@ -168,14 +173,30 @@ final class CaptureSession {
 
     /// Keeps the stream's output size equal to the window size (× backing scale), so the content always fills
     /// the frame and the normalized crop stays aligned after the Zoom window is resized (#14).
+    /// Also notices when the captured window no longer exists (the meeting was left) and reports it through
+    /// `onWindowClosed`, instead of relying only on ScreenCaptureKit stopping the stream.
     private func monitorWindowSize() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: Self.resizeCheckInterval)
-            guard !Task.isCancelled, isStreamRunning, let stream,
-                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                  let window = content.windows.first(where: { $0.windowID == windowID }),
-                  window.frame.size != capturedSize,
-                  !Task.isCancelled else { continue }
+            guard !Task.isCancelled, isStreamRunning, let stream else { continue }
+
+            // Include off-screen windows: a minimised window or one on another Space still exists.
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard !Task.isCancelled, isStreamRunning else { continue }
+
+            switch Self.windowPresence(of: windowID, in: content?.windows.map(\.windowID)) {
+            case .unknown:
+                continue
+            case .gone:
+                logger.info("Captured window \(self.windowID) no longer exists; stopping capture")
+                onWindowClosed()
+                return
+            case .present:
+                break
+            }
+
+            guard let window = content?.windows.first(where: { $0.windowID == windowID }),
+                  window.frame.size != capturedSize else { continue }
 
             capturedSize = window.frame.size
             let config = Self.makeConfiguration(for: window)
@@ -186,6 +207,21 @@ final class CaptureSession {
                 logger.error("Failed to update stream configuration: \(String(describing: error))")
             }
         }
+    }
+
+    enum WindowPresence: Equatable {
+        case present
+        case gone
+        /// The window list could not be fetched; never treated as closed.
+        case unknown
+    }
+
+    /// Whether `windowID` is among `windowIDs` (the IDs of all windows, on- and off-screen).
+    /// `nil` means the list could not be fetched; an empty list is implausible (there is always some window)
+    /// and is treated as unknown too, so a glitch never ends a capture.
+    nonisolated static func windowPresence(of windowID: CGWindowID, in windowIDs: [CGWindowID]?) -> WindowPresence {
+        guard let windowIDs, !windowIDs.isEmpty else { return .unknown }
+        return windowIDs.contains(windowID) ? .present : .gone
     }
 
     /// Stream / screenshot configuration at the display's backing scale (#7).

@@ -324,7 +324,7 @@ struct NotchUnifiedView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(!appState.isZoomRunning || !appState.hasScreenCapturePermission || appState.isSelectingRegion)
+                .disabled(!isButtonEnabled)
                 .opacity(isButtonEnabled ? 1.0 : 0.4)
 
                 if !appState.isCapturing {
@@ -362,6 +362,7 @@ struct NotchUnifiedView: View {
 
     private var isButtonEnabled: Bool {
         appState.isZoomRunning && appState.hasScreenCapturePermission && !appState.isSelectingRegion
+            && !appState.isFinishingCapture
     }
 }
 

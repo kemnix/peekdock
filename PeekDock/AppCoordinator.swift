@@ -12,6 +12,8 @@ final class AppCoordinator {
     enum StopReason {
         case user
         case zoomQuit
+        /// The captured window no longer exists (e.g. the user left the meeting).
+        case windowClosed
         case streamError(any Error)
         case startFailed(any Error)
         case appTerminating
@@ -32,6 +34,14 @@ final class AppCoordinator {
     private var stopTask: Task<Void, Never>?
     /// Leftover sessions from earlier runs that are still to be offered for review.
     private var pendingRecovery: [URL] = []
+    /// The export currently running (writes files, then removes the session directory).
+    private var exportTask: Task<Void, Error>?
+    /// True while the quit confirmation is on screen; reviews and recovery prompts wait for the answer.
+    private var isConfirmingQuit = false
+    /// A finished session whose review was held back while the quit confirmation was showing.
+    private var deferredReview: URL?
+    /// Set once the app has committed to quitting; no review window or recovery prompt opens after that.
+    private(set) var isTerminating = false
 
     init() {
         let state = appState
@@ -47,8 +57,10 @@ final class AppCoordinator {
         zoomMonitor.start()
     }
 
-    /// True while a capture is running or still being finalized.
-    var hasActiveCapture: Bool { session != nil || stopTask != nil }
+    /// What, if anything, should make quitting ask first.
+    var quitBlocker: QuitBlocker? {
+        QuitBlocker.current(isCapturing: session != nil, isFinishingCapture: stopTask != nil, isExporting: exportTask != nil)
+    }
 
     func toggleCapture() {
         if session != nil {
@@ -141,6 +153,9 @@ final class AppCoordinator {
                             self?.streamStopped(with: error, token: token)
                         }
                     }
+                },
+                onWindowClosed: { [weak self] in
+                    self?.windowClosed(token: token)
                 }
             )
         } catch {
@@ -198,6 +213,7 @@ final class AppCoordinator {
         switch reason {
         case .user: appState.notice = slideCount == 0 ? .noSlidesCaptured : nil
         case .zoomQuit: appState.notice = .stoppedZoomQuit
+        case .windowClosed: appState.notice = .stoppedWindowClosed
         case .streamError(let error): appState.notice = .streamStopped(error)
         case .startFailed(let error): appState.notice = .captureFailed(error)
         case .appTerminating: appState.notice = nil
@@ -207,6 +223,17 @@ final class AppCoordinator {
 
         if case .appTerminating = reason {
             // Kept on disk; offered for review on next launch.
+            return
+        }
+        if isTerminating {
+            // A stop that was already finishing when the user chose to quit: don't open the review just
+            // before the app goes away. The session stays on disk and is offered on next launch.
+            logger.info("Quitting; keeping \(result.directory.path) for next launch")
+            return
+        }
+        if isConfirmingQuit {
+            // Shown if the user cancels the quit.
+            deferredReview = result.directory
             return
         }
         guard !reviewWindow.isOpen else {
@@ -229,6 +256,13 @@ final class AppCoordinator {
         Task { await stopCapture(reason: .streamError(error)) }
     }
 
+    /// The poll in `CaptureSession` found the captured window gone. Same stop path as every other trigger;
+    /// if ScreenCaptureKit also reports the stream stopped, the generation check / `stopCapture` dedupe it.
+    private func windowClosed(token: Int) {
+        guard token == generation, session != nil else { return }
+        Task { await stopCapture(reason: .windowClosed) }
+    }
+
     private func handleZoomTerminated() {
         if appState.isSelectingRegion {
             regionSelector.close()
@@ -242,7 +276,7 @@ final class AppCoordinator {
     // MARK: - Review
 
     private func showReview(sessionDirectory: URL) {
-        reviewWindow.show(
+        let opened = reviewWindow.show(
             sessionDirectory: sessionDirectory,
             onExport: { [weak self] options in
                 try await self?.export(options: options, sessionDirectory: sessionDirectory)
@@ -253,26 +287,71 @@ final class AppCoordinator {
                 self?.reviewDidFinish()
             }
         )
+        guard !opened else { return }
+        // The session stays on disk and is offered again on next launch; move on to the next leftover.
+        appState.notice = .reviewFailed
+        reviewDidFinish()
     }
 
     private func export(options: ReviewExportOptions, sessionDirectory: URL) async throws {
-        do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try PdfExporter.export(slides: options.slides, format: options.format, destination: options.destination)
-            }.value
-            appState.notice = .exportCompleted
+        // The whole export, including removing the session afterwards, is one task so that quitting can
+        // wait for it to finish (#9) instead of leaving a half-written folder behind.
+        let task = Task { @MainActor [weak self] in
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try PdfExporter.export(slides: options.slides, format: options.format, destination: options.destination)
+                }.value
+            } catch {
+                logger.error("Export failed: \(error.localizedDescription)")
+                self?.appState.notice = .exportFailed(error)
+                throw error
+            }
+            self?.appState.notice = .exportCompleted
             CaptureStorage.removeSession(at: sessionDirectory)
-            reviewDidFinish()
-        } catch {
-            logger.error("Export failed: \(error.localizedDescription)")
-            appState.notice = .exportFailed(error)
-            throw error
+            self?.reviewDidFinish()
+        }
+        exportTask = task
+        defer { exportTask = nil }
+        try await task.value
+    }
+
+    // MARK: - Quitting
+
+    /// Call before showing the quit confirmation; a stop that finishes meanwhile holds back its review.
+    func beginQuitConfirmation() {
+        isConfirmingQuit = true
+    }
+
+    /// The user cancelled the quit: show whatever was held back while the confirmation was up.
+    func cancelQuit() {
+        isConfirmingQuit = false
+        if let dir = deferredReview {
+            deferredReview = nil
+            if !reviewWindow.isOpen {
+                showReview(sessionDirectory: dir)
+                return
+            }
+        }
+        // Deferred: never run the recovery alert inside applicationShouldTerminate.
+        reviewDidFinish()
+    }
+
+    /// The user confirmed quitting: stop a running capture (or wait for a stop in progress) and wait for a
+    /// running export. Nothing opens a review afterwards; finished sessions are offered on next launch.
+    func prepareForTermination() async {
+        isConfirmingQuit = false
+        isTerminating = true
+        deferredReview = nil
+        pendingRecovery = []
+        await stopCapture(reason: .appTerminating)
+        if let exportTask {
+            _ = await exportTask.result // failure or success; either way the quit goes ahead
         }
     }
 
     /// After a review is closed, continue offering leftover sessions (if any remain from launch).
     private func reviewDidFinish() {
-        guard !pendingRecovery.isEmpty else { return }
+        guard !pendingRecovery.isEmpty, !isTerminating else { return }
         Task {
             // Let the review window finish closing first.
             try? await Task.sleep(for: .milliseconds(300))
@@ -297,7 +376,7 @@ final class AppCoordinator {
     }
 
     private func offerNextLeftoverSession() {
-        guard session == nil, stopTask == nil, !reviewWindow.isOpen else { return }
+        guard session == nil, stopTask == nil, !reviewWindow.isOpen, !isTerminating, !isConfirmingQuit else { return }
         guard !pendingRecovery.isEmpty else { return }
         let dir = pendingRecovery.removeFirst()
         let count = CaptureStorage.slideCount(in: dir)
@@ -330,5 +409,22 @@ final class AppCoordinator {
         default:
             pendingRecovery = []
         }
+    }
+}
+
+/// Why quitting should ask for confirmation first, in priority order.
+enum QuitBlocker: Equatable {
+    /// A capture is running; it is stopped before quitting.
+    case capturing
+    /// A stop is writing its last slides; quitting waits for it.
+    case finishingCapture
+    /// An export is writing files; quitting waits for it.
+    case exporting
+
+    static func current(isCapturing: Bool, isFinishingCapture: Bool, isExporting: Bool) -> QuitBlocker? {
+        if isCapturing { return .capturing }
+        if isFinishingCapture { return .finishingCapture }
+        if isExporting { return .exporting }
+        return nil
     }
 }

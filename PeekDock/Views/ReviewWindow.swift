@@ -15,17 +15,20 @@ final class ReviewWindowController {
     ///   so the user can retry. On success the window closes.
     /// - `onDiscard` is called after the user confirms discarding the session.
     /// - `sessionDirectory` is owned by this review; callers must not reuse AppState for cleanup.
+    /// - `show` returns false if the review could not be opened (slides unreadable, no screen, another review
+    ///   open). The session directory is left untouched; the caller reports it.
     var isOpen: Bool { window != nil }
 
+    @discardableResult
     func show(sessionDirectory: URL,
               onExport: @escaping (ReviewExportOptions) async throws -> Void,
-              onDiscard: @escaping () -> Void) {
+              onDiscard: @escaping () -> Void) -> Bool {
         guard window == nil else {
             // Only one review at a time; the caller is expected to check `isOpen`.
             // The new session's files stay in the temp directory untouched.
             logger.error("Review window already open; ignoring session \(sessionDirectory.path)")
             window?.makeKeyAndOrderFront(nil)
-            return
+            return false
         }
 
         let session = ReviewSession()
@@ -33,7 +36,15 @@ final class ReviewWindowController {
             try session.loadSlides(from: sessionDirectory)
         } catch {
             logger.error("Failed to load slides: \(error.localizedDescription)")
-            return
+            return false
+        }
+        guard !session.slides.isEmpty else {
+            logger.error("No slides in \(sessionDirectory.path)")
+            return false
+        }
+        guard let screen = NSScreen.preferredForNewWindow else {
+            logger.error("No screen to show the review on")
+            return false
         }
 
         let reviewView = ReviewView(
@@ -47,13 +58,12 @@ final class ReviewWindowController {
         )
         let hostingView = NSHostingView(rootView: reviewView.environment(LocalizationManager.shared))
 
-        guard let screen = NSScreen.main else { return }
-
-        let windowWidth: CGFloat = 1000
-        let windowHeight: CGFloat = 700
+        let visible = screen.visibleFrame
+        let windowWidth: CGFloat = min(1000, visible.width)
+        let windowHeight: CGFloat = min(700, visible.height)
         let windowRect = NSRect(
-            x: screen.frame.midX - windowWidth / 2,
-            y: screen.frame.midY - windowHeight / 2,
+            x: visible.midX - windowWidth / 2,
+            y: visible.midY - windowHeight / 2,
             width: windowWidth,
             height: windowHeight
         )
@@ -65,7 +75,7 @@ final class ReviewWindowController {
             defer: false
         )
 
-        window.title = LocalizationManager.shared.t("review.window.title")
+        window.bindLocalizedTitle("review.window.title")
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.level = .floating
@@ -104,6 +114,7 @@ final class ReviewWindowController {
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     private func performExport(_ options: ReviewExportOptions,

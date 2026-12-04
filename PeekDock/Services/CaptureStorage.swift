@@ -73,7 +73,7 @@ final class CaptureStorage {
         }
 
         // 4 digits so lexicographic order (used by the review) matches capture order.
-        let fileName = String(format: "\(Self.slidePrefix)%04d.png", slideCount + 1)
+        let fileName = String(format: "\(Self.slidePrefix)%04ld.png", slideCount + 1)
         let fileURL = dir.appendingPathComponent(fileName)
         try pngData.write(to: fileURL, options: .atomic)
         slideCount += 1

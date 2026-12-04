@@ -17,6 +17,8 @@ enum StatusMessage {
     case exportCompleted
     case noSlidesCaptured
     case stoppedZoomQuit
+    case stoppedWindowClosed
+    case reviewFailed
     case snapshotFailed(any Error)
     case captureFailed(any Error)
     case streamStopped(any Error)
@@ -39,6 +41,8 @@ enum StatusMessage {
         case .exportCompleted: return l10n.t("status.exportCompleted")
         case .noSlidesCaptured: return l10n.t("status.noSlidesCaptured")
         case .stoppedZoomQuit: return l10n.t("status.stoppedZoomQuit")
+        case .stoppedWindowClosed: return l10n.t("status.stoppedWindowClosed")
+        case .reviewFailed: return l10n.t("status.reviewFailed")
         case .snapshotFailed(let error): return l10n.t("status.snapshotFailed", error.localizedDescription)
         case .captureFailed(let error): return l10n.t("status.captureFailed", error.localizedDescription)
         case .streamStopped(let error): return l10n.t("status.streamStopped", error.localizedDescription)

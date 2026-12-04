@@ -55,24 +55,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// #5: quitting during a capture asks first, then runs the normal stop path so pending slides are
-    /// written; they are offered for review on the next launch.
+    /// #5: quitting during a capture, while a stop is still saving, or during an export asks first, then
+    /// lets that work finish (stopping a running capture through the normal stop path) before quitting.
+    /// Captured sessions are offered for review on the next launch; no review window opens while quitting.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard coordinator.hasActiveCapture else { return .terminateNow }
+        guard let blocker = coordinator.quitBlocker else { return .terminateNow }
+
+        let prefix: String
+        switch blocker {
+        case .capturing: prefix = "quit.capturing"
+        case .finishingCapture: prefix = "quit.finishing"
+        case .exporting: prefix = "quit.exporting"
+        }
 
         let l10n = LocalizationManager.shared
         let alert = NSAlert()
-        alert.messageText = l10n.t("quit.capturing.title")
-        alert.informativeText = l10n.t("quit.capturing.body")
+        alert.messageText = l10n.t("\(prefix).title")
+        alert.informativeText = l10n.t("\(prefix).body")
         alert.alertStyle = .warning
-        alert.addButton(withTitle: l10n.t("quit.capturing.confirm"))
+        alert.addButton(withTitle: l10n.t("\(prefix).confirm"))
         alert.addButton(withTitle: l10n.t("button.cancel"))
 
+        coordinator.beginQuitConfirmation()
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            coordinator.cancelQuit()
+            return .terminateCancel
+        }
 
         Task { [coordinator] in
-            await coordinator.stopCapture(reason: .appTerminating)
+            await coordinator.prepareForTermination()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -114,7 +126,8 @@ struct MenuBarView: View {
         Button(coordinator.appState.isCapturing ? l10n.t("menu.stopCapture") : l10n.t("menu.startCapture")) {
             coordinator.toggleCapture()
         }
-        .disabled(!coordinator.appState.isCapturing && !coordinator.appState.isZoomRunning)
+        .disabled(coordinator.appState.isFinishingCapture
+                  || (!coordinator.appState.isCapturing && !coordinator.appState.isZoomRunning))
 
         Divider()
 
