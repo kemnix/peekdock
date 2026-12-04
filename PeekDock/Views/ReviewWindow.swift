@@ -1,12 +1,14 @@
 import AppKit
 import SwiftUI
+import os.log
+
+private let logger = Logger(subsystem: "dev.kemnix.peekdock", category: "ReviewWindow")
 
 @MainActor
 final class ReviewWindowController {
     private var window: ReviewPanel?
-    var onShow: (() -> Void)?
-    var onClose: (() -> Void)?
-    var onShouldCancel: (() -> Void)?
+    private var session: ReviewSession?
+    private var onDiscard: (() -> Void)?
 
     /// Contract (shared between capture and review work):
     /// - `onExport` performs the export off the main thread. It throws on failure; the window stays open
@@ -18,32 +20,32 @@ final class ReviewWindowController {
     func show(sessionDirectory: URL,
               onExport: @escaping (ReviewExportOptions) async throws -> Void,
               onDiscard: @escaping () -> Void) {
-        onShouldCancel = onDiscard
-        let onSave: (ReviewExportOptions) -> Void = { options in
-            Task { @MainActor in try? await onExport(options) }
+        guard window == nil else {
+            // Only one review at a time; the caller is expected to check `isOpen`.
+            // The new session's files stay in the temp directory untouched.
+            logger.error("Review window already open; ignoring session \(sessionDirectory.path)")
+            window?.makeKeyAndOrderFront(nil)
+            return
         }
-        let session = ReviewSession()
 
+        let session = ReviewSession()
         do {
             try session.loadSlides(from: sessionDirectory)
         } catch {
-            print("Failed to load slides: \(error)")
+            logger.error("Failed to load slides: \(error.localizedDescription)")
             return
         }
 
         let reviewView = ReviewView(
             session: session,
             onSave: { [weak self] options in
-                self?.close()
-                onSave(options)
+                self?.performExport(options, using: onExport)
             },
             onCancel: { [weak self] in
                 self?.attemptCancel()
             }
         )
-        let rootView = reviewView.environment(LocalizationManager.shared)
-
-        let hostingView = NSHostingView(rootView: rootView)
+        let hostingView = NSHostingView(rootView: reviewView.environment(LocalizationManager.shared))
 
         guard let screen = NSScreen.main else { return }
 
@@ -64,34 +66,74 @@ final class ReviewWindowController {
         )
 
         window.title = LocalizationManager.shared.t("review.window.title")
-        window.isFloatingPanel = true // Make it a floating panel
-        window.level = .floating // Use floating level to stay visible above other windows
-        window.isMovableByWindowBackground = false // Disable background movement
-        window.hidesOnDeactivate = false // Don't hide when other apps become active
+        window.isReleasedWhenClosed = false
+        window.isFloatingPanel = true
+        window.level = .floating
+        window.isMovableByWindowBackground = false
+        window.hidesOnDeactivate = false
         window.contentView = hostingView
         window.backgroundColor = .black
 
-        // Set key handler for keyboard shortcuts
-        window.keyHandler = { key in
-            reviewView.handleKeyPress(key)
+        // Fallback for keys the focused SwiftUI view did not consume (e.g. when the list is not
+        // first responder). Routed to the session object directly, never to a copied view struct.
+        window.keyHandler = { [weak session] event in
+            guard let session, !session.isExporting else { return false }
+            switch event.specialKey {
+            case .upArrow?, .leftArrow?:
+                session.selectPrevious()
+                return true
+            case .downArrow?, .rightArrow?:
+                session.selectNext()
+                return true
+            default:
+                if event.charactersIgnoringModifiers == " " {
+                    session.toggleSelectedSlideInclusion()
+                    return true
+                }
+                return false
+            }
         }
 
-        // Set close handler for window close button
         window.shouldCloseHandler = { [weak self] in
-            return self?.attemptCancel() ?? false
+            self?.attemptCancel() ?? true
         }
+
+        self.window = window
+        self.session = session
+        self.onDiscard = onDiscard
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-
-        self.window = window
-
-        // Trigger show callback
-        onShow?()
     }
 
+    private func performExport(_ options: ReviewExportOptions,
+                               using onExport: @escaping (ReviewExportOptions) async throws -> Void) {
+        guard let session, !session.isExporting else { return }
+        session.isExporting = true
+        session.exportErrorMessage = nil
+
+        Task { @MainActor [weak self] in
+            do {
+                try await onExport(options)
+                session.isExporting = false
+                self?.close()
+            } catch {
+                logger.error("Export failed: \(error.localizedDescription)")
+                session.isExporting = false
+                session.exportErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Asks for confirmation and discards the session. Returns true if the window was closed.
     @discardableResult
     private func attemptCancel() -> Bool {
+        // Closing mid-export would race with the coordinator's cleanup of the temp directory.
+        if session?.isExporting == true {
+            NSSound.beep()
+            return false
+        }
+
         let alert = NSAlert()
         alert.messageText = LocalizationManager.shared.t("review.discard.title")
         alert.informativeText = LocalizationManager.shared.t("review.discard.body")
@@ -99,28 +141,30 @@ final class ReviewWindowController {
         alert.addButton(withTitle: LocalizationManager.shared.t("review.discard.confirm"))
         alert.addButton(withTitle: LocalizationManager.shared.t("button.cancel"))
 
-        let response = alert.runModal()
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
 
-        if response == .alertFirstButtonReturn {
-            onShouldCancel?()
-            close()
-            return true
-        }
-        return false
+        onDiscard?()
+        close()
+        return true
     }
 
     func close() {
+        let window = self.window
+        self.window = nil
+        session = nil
+        onDiscard = nil
+        window?.shouldCloseHandler = nil
+        window?.keyHandler = nil
         window?.close()
-        window = nil
-
-        // Trigger close callback
-        onClose?()
     }
 }
 
-// Custom panel subclass for keyboard handling
+/// Panel that routes Esc to the discard confirmation and handles list navigation keys
+/// that the SwiftUI content did not consume.
 final class ReviewPanel: NSPanel {
-    var keyHandler: ((String) -> Void)?
+    /// Returns true if the key was handled.
+    var keyHandler: ((NSEvent) -> Bool)?
+    /// Returns true if the window may close (the handler closes it itself).
     var shouldCloseHandler: (() -> Bool)?
 
     override var canBecomeKey: Bool { true }
@@ -131,32 +175,30 @@ final class ReviewPanel: NSPanel {
     }
 
     override func performClose(_ sender: Any?) {
-        // Trigger the cancel handler instead of immediately closing
         if let handler = shouldCloseHandler {
-            let shouldClose = handler()
-            if shouldClose {
-                super.performClose(sender)
-            }
+            // The handler closes the window itself when confirmed.
+            _ = handler()
         } else {
             super.performClose(sender)
         }
     }
 
-    override func keyDown(with event: NSEvent) {
-        let key = event.charactersIgnoringModifiers ?? ""
-        keyHandler?(key)
+    /// Esc arrives here when a focused view (e.g. the list) interprets it as cancelOperation.
+    override func cancelOperation(_ sender: Any?) {
+        performClose(nil)
+    }
 
-        // Handle common keyboard shortcuts (suppress system sounds)
+    override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape
             performClose(nil)
-        } else {
-            // Don't call super to avoid keyboard sounds
-            // System sounds are handled through NSEvent's default behavior
+            return
         }
+        if keyHandler?(event) == true { return }
+        // Swallow other keys instead of calling super to avoid the system beep.
     }
 }
 
-struct ReviewExportOptions {
+struct ReviewExportOptions: Sendable {
     let slides: [SlideItem]
     let format: ExportFormat
     let destination: URL
