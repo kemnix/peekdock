@@ -6,13 +6,12 @@ final class RegionSelectorWindowController {
     private var hasResolved = false
 
     @MainActor func show(snapshot: NSImage, onConfirm: @escaping (CGRect) -> Void, onCancel: @escaping () -> Void) {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = Self.preferredScreen() else { return }
 
         hasResolved = false
 
         let view = RegionSelectorView(
             snapshot: snapshot,
-            zoomWindowSize: nil,
             onConfirm: { [weak self] rect in
                 DispatchQueue.main.async {
                     self?.hasResolved = true
@@ -75,6 +74,14 @@ final class RegionSelectorWindowController {
         window?.orderOut(nil)
         window?.contentView = nil
         window = nil
+    }
+
+    /// Screen under the mouse pointer, falling back to the key screen, then the menu-bar screen.
+    @MainActor private static func preferredScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
     }
 
     private func computeWindowRect(for snapshotSize: CGSize, on screen: NSScreen) -> NSRect {
