@@ -192,6 +192,15 @@ final class DiffEngineTests: XCTestCase {
     }
 
     private let sigTitle: [Fill] = [(x0: 0, y0: 0, x1: 200, y1: 16, v: 0)]
+
+    /// The i-th frame of a burst of distinct one-tick flips over the text area.
+    /// Kept as a separate, explicitly typed function: inlined in a `map` closure it made older
+    /// compilers (Xcode 16) time out type-checking the expression.
+    private func flipFrame(_ i: Int) -> DiffEngine.Signature? {
+        let value: Int = 40 + (i % 2) * 120 + i
+        let fill: Fill = (x0: 0, y0: 32, x1: 128, y1: 96, v: UInt8(value))
+        return sig(sigTitle + [fill])
+    }
     private let sigPicture: [Fill] = [(x0: 160, y0: 32, x1: 240, y1: 128, v: 0)]
     private func sigTile(_ v: UInt8) -> [Fill] { [(x0: 208, y0: 112, x1: 256, y1: 144, v: v)] }
 
@@ -373,7 +382,7 @@ final class DiffEngineTests: XCTestCase {
         for shown in [5, 6] {
             engine.reset()
             var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil]
-            ticks += (0..<12).map { sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: UInt8(40 + ($0 % 2) * 120 + $0))]) }
+            ticks += (0..<12).map { flipFrame($0) }
             ticks += [sig(sigTitle + body(7))] + Array(repeating: nil, count: shown - 1)      // F at 16
             ticks += [sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: 180)])] + Array(repeating: nil, count: 10)
             // A (2), F after settling (18), G (16 + shown + 2). No flip frame is saved.
@@ -386,7 +395,7 @@ final class DiffEngineTests: XCTestCase {
     /// it must not hide the landed slide F, nor the next text-only slide G.
     func testLongFlipBurstThatChangedRestOfSlideDoesNotHideLaterSlides() {
         var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(1) + sigPicture), nil, nil, nil]
-        ticks += (0..<16).map { sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: UInt8(40 + ($0 % 2) * 120 + $0))]) }
+        ticks += (0..<16).map { flipFrame($0) }
         ticks += [sig(sigTitle + body(7))] + Array(repeating: nil, count: 5)    // F at 20
         ticks += [sig(sigTitle + body(0))] + Array(repeating: nil, count: 5)    // G at 26
         let saved = savedIndices(signatures: ticks)
