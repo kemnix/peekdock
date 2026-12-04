@@ -25,6 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let onboardingWindow = OnboardingWindowController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Unit tests are hosted in the app; don't start monitoring or show any windows for them.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+
         coordinator.start()
 
         let defaults = UserDefaults.standard

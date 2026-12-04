@@ -25,12 +25,17 @@ final class CaptureStorage {
 
     private static let slidePrefix = "slide_"
 
+    private let root: URL
     private(set) var sessionDirectory: URL?
     private(set) var slideCount = 0
 
+    /// - Parameter root: where session directories are created. Tests pass a temporary directory.
+    init(root: URL = CaptureStorage.sessionsRoot) {
+        self.root = root
+    }
+
     /// Creates a new, uniquely named session directory (#4): `yyyy-MM-dd_HH-mm-ss`, with `-2`, `-3`, … on collision.
     func startSession(now: Date = Date()) throws -> URL {
-        let root = Self.sessionsRoot
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let formatter = DateFormatter()
@@ -93,8 +98,7 @@ final class CaptureStorage {
     // MARK: - Finished sessions
 
     /// Session directories left over from previous runs, newest first.
-    static func leftoverSessions() -> [URL] {
-        let root = sessionsRoot
+    static func leftoverSessions(in root: URL = sessionsRoot) -> [URL] {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey],
