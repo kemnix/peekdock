@@ -4,19 +4,30 @@ import SwiftUI
 @MainActor
 final class ReviewWindowController {
     private var window: ReviewPanel?
-    private var isOpen = false
     var onShow: (() -> Void)?
     var onClose: (() -> Void)?
     var onShouldCancel: (() -> Void)?
 
-    func show(sessionDirectory: URL, onSave: @escaping (ReviewExportOptions) -> Void, onCancel: @escaping () -> Void) {
+    /// Contract (shared between capture and review work):
+    /// - `onExport` performs the export off the main thread. It throws on failure; the window stays open
+    ///   so the user can retry. On success the window closes.
+    /// - `onDiscard` is called after the user confirms discarding the session.
+    /// - `sessionDirectory` is owned by this review; callers must not reuse AppState for cleanup.
+    var isOpen: Bool { window != nil }
+
+    func show(sessionDirectory: URL,
+              onExport: @escaping (ReviewExportOptions) async throws -> Void,
+              onDiscard: @escaping () -> Void) {
+        onShouldCancel = onDiscard
+        let onSave: (ReviewExportOptions) -> Void = { options in
+            Task { @MainActor in try? await onExport(options) }
+        }
         let session = ReviewSession()
 
         do {
             try session.loadSlides(from: sessionDirectory)
         } catch {
             print("Failed to load slides: \(error)")
-            onCancel()
             return
         }
 
@@ -74,7 +85,6 @@ final class ReviewWindowController {
         NSApp.activate(ignoringOtherApps: true)
 
         self.window = window
-        isOpen = true
 
         // Trigger show callback
         onShow?()
@@ -100,7 +110,6 @@ final class ReviewWindowController {
     }
 
     func close() {
-        isOpen = false
         window?.close()
         window = nil
 

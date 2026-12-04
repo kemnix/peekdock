@@ -144,48 +144,33 @@ final class AppCoordinator {
 
     private func showReview(sessionDirectory: String) {
         let sessionURL = URL(fileURLWithPath: sessionDirectory)
-        reviewWindow.onShouldCancel = { [weak self] in
-            Task { @MainActor in
-                await self?.cleanupTempFiles()
+        reviewWindow.show(
+            sessionDirectory: sessionURL,
+            onExport: { [weak self] options in
+                try await self?.export(options: options, sessionDirectory: sessionDirectory)
+            },
+            onDiscard: { [weak self] in
+                self?.storage.cleanupSession(at: sessionDirectory)
             }
-        }
-
-        reviewWindow.show(sessionDirectory: sessionURL) { [weak self] options in
-            self?.handleExport(options: options)
-        } onCancel: {
-        }
+        )
     }
 
-    private func handleExport(options: ReviewExportOptions) {
-        Task {
-            do {
+    private func export(options: ReviewExportOptions, sessionDirectory: String) async throws {
+        do {
+            try await Task.detached(priority: .userInitiated) {
                 try PdfExporter.export(slides: options.slides, format: options.format, destination: options.destination)
-                await MainActor.run {
-                    appState.statusMessage = LocalizationManager.shared.t("status.exportCompleted")
-                }
-
-                // Clean up temp files after successful export
-                await cleanupTempFiles()
-            } catch {
-                logger.error("Export failed: \(error.localizedDescription)")
-                await MainActor.run {
-                    appState.statusMessage = LocalizationManager.shared.t("status.exportFailed", error.localizedDescription)
-                }
-            }
+            }.value
+            appState.statusMessage = LocalizationManager.shared.t("status.exportCompleted")
+            storage.cleanupSession(at: sessionDirectory)
+        } catch {
+            logger.error("Export failed: \(error.localizedDescription)")
+            appState.statusMessage = LocalizationManager.shared.t("status.exportFailed", error.localizedDescription)
+            throw error
         }
     }
 
     private func hideReviewWindow() {
         reviewWindow.close()
-    }
-
-    private func cleanupTempFiles() async {
-        if let sessionDir = appState.sessionDirectory {
-            storage.cleanupSession(at: sessionDir)
-            await MainActor.run {
-                appState.sessionDirectory = nil
-            }
-        }
     }
 
     // MARK: - Frame Handling (called from background thread)
