@@ -33,10 +33,11 @@ The app lives quietly in your MacBook's notch as a pair of animated eyes — gla
 
 ## Installation
 
-1. Download the latest `peekdock_v1.0.0.zip` from the [Releases page](https://github.com/kemnix/peekdock/releases) and unzip it.
+1. Download the latest `peekdock_v2.0.0.zip` from the [Releases page](https://github.com/kemnix/peekdock/releases) and unzip it.
 2. Move `PeekDock.app` into your `Applications` folder.
-3. **First launch** — PeekDock is not notarized by Apple, so macOS Gatekeeper will block it by default. Use one of the following:
-   - **Right-click** (or Control-click) `PeekDock.app` → **Open** → confirm **Open** in the dialog. You only need to do this once.
+3. **First launch** — PeekDock is not notarized by Apple, so macOS Gatekeeper will block it by default. Use one of the following (only needed once):
+   - Open `PeekDock.app` once and dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to the PeekDock message, and confirm. (On macOS 15 the old right-click → Open shortcut no longer bypasses Gatekeeper.)
+   - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/PeekDock.app`
 4. Follow the onboarding screen, then grant **Screen Recording** permission when prompted:
    System Settings → Privacy & Security → Screen Recording → enable PeekDock.
 
@@ -106,10 +107,11 @@ PeekDockはZoomウィンドウを監視し、スライドが切り替わるた�
 
 ## インストール
 
-1. [Releases ページ](https://github.com/kemnix/peekdock/releases) から最新の `peekdock_v1.0.0.zip` をダウンロードし、解凍
+1. [Releases ページ](https://github.com/kemnix/peekdock/releases) から最新の `peekdock_v2.0.0.zip` をダウンロードし、解凍
 2. `PeekDock.app` を `アプリケーション` フォルダへ移動
-3. **初回起動** — PeekDockはApple公証（notarize）されていないため、Gatekeeperに標準ではブロックされます。以下の方法で起動してください:
-   - `PeekDock.app` を **右クリック**（またはControl＋クリック）→ **開く** → ダイアログで **開く** を選択。初回のみ必要です
+3. **初回起動** — PeekDockはApple公証（notarize）されていないため、Gatekeeperに標準ではブロックされます。以下のどちらかの方法で起動してください（初回のみ）:
+   - `PeekDock.app` を一度開いて警告を閉じたあと、**システム設定 → プライバシーとセキュリティ** を下までスクロールし、PeekDockのメッセージの横にある **このまま開く** をクリックして確定。（macOS 15では、右クリック → 開く ではGatekeeperを回避できなくなりました）
+   - またはターミナルで: `xattr -dr com.apple.quarantine /Applications/PeekDock.app`
 4. オンボーディング画面の指示に従い、**画面収録** の権限を許可:
    システム設定 → プライバシーとセキュリティ → 画面収録 → PeekDock を有効化
 
