@@ -249,6 +249,7 @@ final class AppCoordinator {
             },
             onDiscard: { [weak self] in
                 CaptureStorage.removeSession(at: sessionDirectory)
+                self?.appState.notice = nil
                 self?.reviewDidFinish()
             }
         )

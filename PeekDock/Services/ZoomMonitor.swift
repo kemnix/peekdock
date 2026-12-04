@@ -52,7 +52,9 @@ final class ZoomMonitor {
     }
 
     private static var isZoomProcessRunning: Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == ZoomWindowMatcher.bundleID }
+        NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier == ZoomWindowMatcher.bundleID && !$0.isTerminated
+        }
     }
 
     private func setZoomRunning(_ running: Bool) {
