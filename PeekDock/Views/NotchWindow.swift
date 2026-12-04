@@ -1,38 +1,112 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Layout
+
+/// Geometry of the notch indicator for one screen configuration.
+///
+/// On a Mac with a notch, the panel covers the notch (slightly overhanging its edges) plus an
+/// eye area to its right. Without a notch (external display only, clamshell mode, older Macs),
+/// a small pill holding just the eyes hangs from the top center of the menu-bar screen and
+/// widens into the same drawer when expanded.
+struct NotchLayout: Equatable {
+    /// Whether the panel is attached to a physical notch.
+    var hasNotch: Bool
+    /// Width of the black fill to the left of the eyes (the notch plus overhang; 0 without a notch).
+    var notchFillWidth: CGFloat
+    /// Height of the collapsed top row (the notch height, or the menu-bar height as a fallback).
+    var topRowHeight: CGFloat
+
+    static let eyeAreaWidth: CGFloat = 64
+    static let drawerHeight: CGFloat = 48
+    /// Overhang on each side of the physical notch so its edges are fully covered.
+    static let notchOverhang: CGFloat = 2
+    /// Panel width used without a notch (same as the original fixed layout: 92 * 2 + 64).
+    static let fallbackPanelWidth: CGFloat = 248
+    /// Width of the collapsed pill without a notch.
+    static let fallbackPillWidth: CGFloat = eyeAreaWidth + 16
+
+    var panelWidth: CGFloat {
+        hasNotch ? notchFillWidth + Self.eyeAreaWidth : Self.fallbackPanelWidth
+    }
+    var panelHeight: CGFloat { topRowHeight + Self.drawerHeight }
+    var collapsedWidth: CGFloat { hasNotch ? panelWidth : Self.fallbackPillWidth }
+
+    /// The collapsed top-row rect inside a panel frame (AppKit coordinates, bottom-left origin).
+    func collapsedRect(inPanelFrame pf: NSRect) -> NSRect {
+        NSRect(x: pf.midX - collapsedWidth / 2, y: pf.maxY - topRowHeight,
+               width: collapsedWidth, height: topRowHeight)
+    }
+
+    /// The screen to attach to: the built-in display with a notch if it is connected and
+    /// active, otherwise the menu-bar screen (`NSScreen.screens.first`).
+    /// `NSScreen.main` is deliberately not used: it follows the key window.
+    @MainActor static func preferredScreen() -> NSScreen? {
+        NSScreen.screens.first(where: { hasNotch($0) }) ?? NSScreen.screens.first
+    }
+
+    @MainActor static func hasNotch(_ screen: NSScreen) -> Bool {
+        screen.safeAreaInsets.top > 0
+            && screen.auxiliaryTopLeftArea != nil
+            && screen.auxiliaryTopRightArea != nil
+    }
+
+    /// Layout and panel frame (screen coordinates) for `screen`.
+    @MainActor static func make(for screen: NSScreen) -> (layout: NotchLayout, frame: NSRect) {
+        let sf = screen.frame
+        if hasNotch(screen),
+           let left = screen.auxiliaryTopLeftArea,
+           let right = screen.auxiliaryTopRightArea {
+            // The notch is the gap between the two unobscured top areas.
+            let notchWidth = max(0, sf.width - left.width - right.width)
+            let layout = NotchLayout(
+                hasNotch: true,
+                notchFillWidth: notchWidth + notchOverhang * 2,
+                topRowHeight: screen.safeAreaInsets.top
+            )
+            let x = sf.minX + left.width - notchOverhang
+            return (layout, NSRect(x: x, y: sf.maxY - layout.panelHeight,
+                                   width: layout.panelWidth, height: layout.panelHeight))
+        }
+
+        // No notch: hang a pill from the top center, about as tall as the menu bar.
+        let menuBarHeight = sf.maxY - screen.visibleFrame.maxY
+        let layout = NotchLayout(
+            hasNotch: false,
+            notchFillWidth: 0,
+            topRowHeight: min(max(menuBarHeight, 24), 32)
+        )
+        return (layout, NSRect(x: sf.midX - layout.panelWidth / 2, y: sf.maxY - layout.panelHeight,
+                               width: layout.panelWidth, height: layout.panelHeight))
+    }
+}
+
+// MARK: - Window controller
+
 @MainActor
 final class NotchWindowController {
     private var panel: NSPanel?
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
     private var viewModel: NotchViewModel?
-
-    private static let notchHalfWidth: CGFloat = 92  // +2 to cover notch edge
-    private static let eyeWidth: CGFloat = 64
-    private static let totalWidth: CGFloat = notchHalfWidth * 2 + eyeWidth
-    private static let topRowHeight: CGFloat = 32
-    private static let drawerHeight: CGFloat = 48
-    private static let maxHeight: CGFloat = topRowHeight + drawerHeight
 
     func show(appState: AppState, onToggleCapture: @escaping () -> Void) {
         guard panel == nil else { return }
-        guard let screen = NSScreen.main else { return }
+        guard let screen = NotchLayout.preferredScreen() else { return }
 
-        let vm = NotchViewModel(appState: appState)
+        let (layout, frame) = NotchLayout.make(for: screen)
+        let vm = NotchViewModel(appState: appState, layout: layout)
         self.viewModel = vm
-
-        let sf = screen.frame
-        let x = sf.midX - Self.notchHalfWidth
-        // Panel always max height, pinned to top. SwiftUI controls visible content.
-        let y = sf.maxY - Self.maxHeight
 
         let rootView = NotchUnifiedView(vm: vm, appState: appState, onToggleCapture: onToggleCapture)
             .environment(LocalizationManager.shared)
         let hosting = NSHostingView(rootView: rootView)
+        // The panel frame is managed here; don't let the SwiftUI content resize the panel.
+        hosting.sizingOptions = []
 
         let p = NSPanel(
-            contentRect: NSRect(x: x, y: y, width: Self.totalWidth, height: Self.maxHeight),
+            contentRect: frame,
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
@@ -45,45 +119,62 @@ final class NotchWindowController {
         p.hasShadow = false
         p.ignoresMouseEvents = true
         p.contentView = hosting
+        p.setFrame(frame, display: false)
         p.orderFrontRegardless()
         self.panel = p
 
-        // Hover: only trigger on the top row (eye area)
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) {
-            [weak self, weak vm] _ in self?.updateHover(vm: vm)
+        // Hover: only trigger on the top row (eye area). Both monitors run on the main thread.
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateHover() }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) {
-            [weak self, weak vm] event in
-            self?.updateHover(vm: vm)
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            MainActor.assumeIsolated { self?.updateHover() }
             return event
+        }
+
+        // Displays connected/disconnected, resolution changed, lid closed/opened, ...
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reposition() }
         }
     }
 
     func close() {
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        if let o = screenObserver { NotificationCenter.default.removeObserver(o); screenObserver = nil }
         panel?.orderOut(nil); panel?.contentView = nil; panel = nil; viewModel = nil
     }
 
-    private func updateHover(vm: NotchViewModel?) {
-        guard let vm, let panel else { return }
+    /// Re-attaches the panel to the right screen after the display configuration changed.
+    private func reposition() {
+        guard let panel, let vm = viewModel,
+              let screen = NotchLayout.preferredScreen() else { return }
+        let (layout, frame) = NotchLayout.make(for: screen)
+        if vm.layout != layout { vm.layout = layout }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        panel.orderFrontRegardless()
+    }
+
+    private func updateHover() {
+        guard let vm = viewModel, let panel else { return }
         let mouse = NSEvent.mouseLocation
         let pf = panel.frame
 
-        // Top row rect (the notch bar with eyes)
-        let topRow = NSRect(x: pf.minX, y: pf.maxY - Self.topRowHeight,
-                            width: pf.width, height: Self.topRowHeight)
-        let inTopRow = topRow.contains(mouse)
-        let inPanelBounds = pf.contains(mouse)
+        // The collapsed top row (notch bar with eyes, or the pill without a notch)
+        let inTopRow = vm.layout.collapsedRect(inPanelFrame: pf).contains(mouse)
+        // Keep expanded while the cursor is anywhere in the (expanded) panel
+        let inExpandedPanel = vm.isExpanded && pf.contains(mouse)
+        let shouldReceiveEvents = inTopRow || inExpandedPanel
 
-        DispatchQueue.main.async {
-            // Keep expanded while cursor is anywhere in the panel
-            let inPanel = vm.isExpanded && inPanelBounds
-            let shouldReceiveEvents = inTopRow || inPanel
+        if vm.isHovering != shouldReceiveEvents {
             vm.isHovering = shouldReceiveEvents
-            if panel.ignoresMouseEvents != !shouldReceiveEvents {
-                panel.ignoresMouseEvents = !shouldReceiveEvents
-            }
+        }
+        if panel.ignoresMouseEvents == shouldReceiveEvents {
+            panel.ignoresMouseEvents = !shouldReceiveEvents
         }
     }
 }
@@ -93,25 +184,44 @@ final class NotchWindowController {
 @MainActor
 @Observable
 final class NotchViewModel {
-    var isHovering = false
+    /// Raw hover state, updated by the window controller on mouse moves.
+    var isHovering = false {
+        didSet {
+            guard isHovering != oldValue else { return }
+            hoverChanged()
+        }
+    }
+    var layout: NotchLayout
+
+    /// Hover-driven expansion. Turns on immediately and off after a short delay, so briefly
+    /// leaving the panel (e.g. overshooting the drawer buttons) doesn't collapse it.
+    private var hoverExpanded = false
+    @ObservationIgnored private var collapseTask: DispatchWorkItem?
+    private static let collapseDelay: TimeInterval = 0.3
 
     private let appState: AppState
-    private var collapseTask: DispatchWorkItem?
 
-    init(appState: AppState) { self.appState = appState }
+    init(appState: AppState, layout: NotchLayout) {
+        self.appState = appState
+        self.layout = layout
+    }
 
-    var isExpanded: Bool { appState.isCapturing || isHovering }
+    var isExpanded: Bool { appState.isCapturing || hoverExpanded }
 
-    func hoverChanged() {
+    private func hoverChanged() {
         collapseTask?.cancel()
-        if !isExpanded {
+        collapseTask = nil
+        if isHovering {
+            hoverExpanded = true
+        } else {
             let task = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                // triggers SwiftUI re-evaluation via isHovering
-                _ = self.isExpanded
+                MainActor.assumeIsolated {
+                    guard let self, !self.isHovering else { return }
+                    self.hoverExpanded = false
+                }
             }
             collapseTask = task
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: task)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.collapseDelay, execute: task)
         }
     }
 }
@@ -134,12 +244,12 @@ struct NotchUnifiedView: View {
         VStack(spacing: 0) {
             // ── Top row: notch fill + eyes (fixed, never moves) ──
             topRow
-                .frame(height: 32)
+                .frame(height: vm.layout.topRowHeight)
 
             // ── Drawer ──
             if vm.isExpanded {
                 drawer
-                    .frame(height: 48)
+                    .frame(height: NotchLayout.drawerHeight)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -147,15 +257,13 @@ struct NotchUnifiedView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(.black)
-        .clipShape(NotchShape(expanded: vm.isExpanded))
+        .clipShape(NotchShape(layout: vm.layout, expanded: vm.isExpanded))
         .animation(.spring(duration: 0.3, bounce: 0.1), value: vm.isExpanded)
-        .onChange(of: vm.isHovering) { _, _ in vm.hoverChanged() }
-        .onChange(of: appState.isCapturing) { _, _ in vm.hoverChanged() }
     }
 
     private var topRow: some View {
         HStack(spacing: 0) {
-            Spacer()
+            Spacer(minLength: 0)
             HStack(spacing: 0) {
                 EyeAnimationView(state: eyeState)
                 if appState.isCapturing {
@@ -166,7 +274,9 @@ struct NotchUnifiedView: View {
                         .shadow(color: .red.opacity(0.8), radius: 3)
                 }
             }
-            .frame(width: 64)
+            .frame(width: NotchLayout.eyeAreaWidth)
+            // Without a notch the eyes sit in a centered pill instead of right of the notch.
+            if !vm.layout.hasNotch { Spacer(minLength: 0) }
         }
     }
 
@@ -204,6 +314,20 @@ struct NotchUnifiedView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
+                if needsPermission {
+                    // Capture can't work without Screen Recording permission: offer the fix instead of a dead button.
+                    Button(action: Self.openScreenRecordingSettings) {
+                        Text(l10n.t("notch.grantPermission"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.8))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(l10n.t("notch.grantPermission.help"))
+                } else {
                 Button(action: onToggleCapture) {
                     Text(buttonLabel)
                         .font(.system(size: 9, weight: .semibold))
@@ -214,8 +338,9 @@ struct NotchUnifiedView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(!appState.isZoomRunning || !appState.hasScreenCapturePermission || appState.isSelectingRegion)
+                .disabled(!isButtonEnabled)
                 .opacity(isButtonEnabled ? 1.0 : 0.4)
+                }
 
                 if !appState.isCapturing {
                     Button(action: {
@@ -250,37 +375,57 @@ struct NotchUnifiedView: View {
         return .gray.opacity(0.8)
     }
 
+    /// Not capturing and Screen Recording permission is missing.
+    private var needsPermission: Bool {
+        !appState.hasScreenCapturePermission && !appState.isCapturing && !appState.isFinishingCapture
+    }
+
+    private static func openScreenRecordingSettings() {
+        // Registers the app in the Screen Recording list (and shows the system prompt the first time).
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private var isButtonEnabled: Bool {
         appState.isZoomRunning && appState.hasScreenCapturePermission && !appState.isSelectingRegion
+            && !appState.isFinishingCapture
     }
 }
 
 // MARK: - Shape
 
+/// Black fill hanging from the top edge with rounded bottom corners. Collapsed, it covers only
+/// the top row (and, without a notch, only the centered pill); expanded, it covers the drawer too.
 struct NotchShape: Shape {
     var contentHeight: CGFloat
+    var horizontalInset: CGFloat
 
-    var animatableData: CGFloat {
-        get { contentHeight }
-        set { contentHeight = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(contentHeight, horizontalInset) }
+        set { contentHeight = newValue.first; horizontalInset = newValue.second }
     }
 
-    init(expanded: Bool) {
-        self.contentHeight = expanded ? 80 : 32
+    init(layout: NotchLayout, expanded: Bool) {
+        self.contentHeight = expanded ? layout.panelHeight : layout.topRowHeight
+        self.horizontalInset = expanded ? 0 : (layout.panelWidth - layout.collapsedWidth) / 2
     }
 
     func path(in rect: CGRect) -> Path {
         let h = contentHeight
-        let r: CGFloat = min(14, h / 2)
+        let minX = rect.minX + horizontalInset
+        let maxX = rect.maxX - horizontalInset
+        let r: CGFloat = min(14, h / 2, (maxX - minX) / 2)
         var p = Path()
-        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + h - r))
-        p.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.minY + h),
-                        control: CGPoint(x: rect.maxX, y: rect.minY + h))
-        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.minY + h))
-        p.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.minY + h - r),
-                        control: CGPoint(x: rect.minX, y: rect.minY + h))
+        p.move(to: CGPoint(x: minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: maxX, y: rect.minY + h - r))
+        p.addQuadCurve(to: CGPoint(x: maxX - r, y: rect.minY + h),
+                       control: CGPoint(x: maxX, y: rect.minY + h))
+        p.addLine(to: CGPoint(x: minX + r, y: rect.minY + h))
+        p.addQuadCurve(to: CGPoint(x: minX, y: rect.minY + h - r),
+                       control: CGPoint(x: minX, y: rect.minY + h))
         p.closeSubpath()
         return p
     }

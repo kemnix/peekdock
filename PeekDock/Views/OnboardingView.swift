@@ -17,13 +17,17 @@ struct OnboardingView: View {
 
     private let startStep: OnboardingStep
     private let onFinish: () -> Void
+    private let onClose: (() -> Void)?
 
     private var isPermissionOnlyMode: Bool { startStep == .permission }
 
-    init(startStep: OnboardingStep = .welcome, onFinish: @escaping () -> Void) {
+    init(startStep: OnboardingStep = .welcome,
+         onFinish: @escaping () -> Void,
+         onClose: (() -> Void)? = nil) {
         self.startStep = startStep
         self._currentStep = State(initialValue: startStep)
         self.onFinish = onFinish
+        self.onClose = onClose
     }
 
     var body: some View {
@@ -46,6 +50,7 @@ struct OnboardingView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
         )
+        .overlay(alignment: .topTrailing) { closeButton }
         .shadow(color: .black.opacity(0.4), radius: 20, y: 6)
         .foregroundStyle(.white)
         .task(id: currentStep) {
@@ -63,6 +68,24 @@ struct OnboardingView: View {
             if !Task.isCancelled && hasPermission && !wasGrantedOnEntry {
                 needsRelaunch = true
             }
+        }
+    }
+
+    /// The window is borderless, so it needs its own close control.
+    @ViewBuilder
+    private var closeButton: some View {
+        if let onClose {
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 24, height: 24)
+                    .background(Color.white.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(l10n.t("button.close"))
+            .accessibilityLabel(l10n.t("button.close"))
+            .padding(12)
         }
     }
 

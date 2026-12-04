@@ -6,13 +6,12 @@ final class RegionSelectorWindowController {
     private var hasResolved = false
 
     @MainActor func show(snapshot: NSImage, onConfirm: @escaping (CGRect) -> Void, onCancel: @escaping () -> Void) {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = NSScreen.preferredForNewWindow else { return }
 
         hasResolved = false
 
         let view = RegionSelectorView(
             snapshot: snapshot,
-            zoomWindowSize: nil,
             onConfirm: { [weak self] rect in
                 DispatchQueue.main.async {
                     self?.hasResolved = true
@@ -41,7 +40,7 @@ final class RegionSelectorWindowController {
             defer: false
         )
 
-        window.title = LocalizationManager.shared.t("region.window.title")
+        window.bindLocalizedTitle("region.window.title")
         window.level = .floating
         window.isReleasedWhenClosed = false
         window.contentView = hostingView

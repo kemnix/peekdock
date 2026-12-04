@@ -30,6 +30,8 @@ final class LocalizationManager {
         }
     }
 
+    /// Resolved from `language` on every access, so any view (or computed property) that calls
+    /// `t(...)` reads `language` and is invalidated by Observation when the language changes.
     private var bundle: Bundle {
         guard let path = Bundle.main.path(forResource: language, ofType: "lproj"),
               let resolved = Bundle(path: path) else {
@@ -39,12 +41,12 @@ final class LocalizationManager {
     }
 
     func t(_ key: String) -> String {
-        NSLocalizedString(key, bundle: bundle, value: key, comment: "")
+        bundle.localizedString(forKey: key, value: key, table: nil)
     }
 
+    /// Looks up `key` and formats it with `args` using the selected language's locale.
     func t(_ key: String, _ args: CVarArg...) -> String {
-        let template = NSLocalizedString(key, bundle: bundle, value: key, comment: "")
-        return String(format: template, arguments: args)
+        String(format: t(key), locale: locale, arguments: args)
     }
 
     var locale: Locale { Locale(identifier: language) }

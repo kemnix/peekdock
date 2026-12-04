@@ -44,10 +44,10 @@ The app lives quietly in your MacBook's notch as a pair of animated eyes — gla
 
 1. **Launch PeekDock.** The animated eyes appear in your notch.
 2. **Start a Zoom meeting.** The eyes switch to *focused*.
-3. **Click Capture** in the notch panel, then drag on the Zoom window to mark the slide area. Press `Enter` to confirm (or `Esc` to cancel).
-4. **Sit back.** Each time the slide changes, PeekDock saves it. The notch shows a running slide count.
-5. **Click Stop** when you're done. The review window opens automatically.
-6. **Pick and export.** Click to select/deselect, drag to reorder, then export as PNG or PDF.
+3. **Click Capture** in the notch panel. A 16:9 area is pre-selected on a snapshot of the Zoom window — drag outside it to draw a new area, drag inside it to move it, or drag a corner to resize. Press `Enter` to confirm (or `Esc` to cancel).
+4. **Sit back.** Each time the slide changes and settles, PeekDock saves it (transitions and animations are skipped). The notch shows a running slide count.
+5. **Click Stop** when you're done — or just leave the meeting or quit Zoom. The review window opens automatically.
+6. **Pick and export.** Click a slide to preview it, use its checkbox (or `Space`) to include/exclude it, drag rows to reorder, then export as PNG or PDF. If the export fails, the window stays open so you can retry.
 
 ### Keyboard shortcuts
 
@@ -55,13 +55,15 @@ The app lives quietly in your MacBook's notch as a pair of animated eyes — gla
 |--------|----------|
 | Confirm region | `Enter` |
 | Cancel region | `Esc` |
-| Toggle slide in review | `Space` |
+| Include/exclude slide in review | `Space` |
 | Navigate slides in review | Arrow keys |
 | Quit | `⌘Q` |
 
 ## Where are my slides?
 
-While a session is running, captures live in `~/Documents/PeekDock/`. Once you export from the review window, files go to the destination you choose. If you discard a session in the review window, its files are deleted.
+While a session is running, captures are stored in `~/Library/Application Support/PeekDock/sessions/`. Once you export from the review window, files go to the folder you choose (PeekDock remembers it; the default is `~/Downloads`), and the temporary copies are deleted. Exports never overwrite existing files — a suffix such as ` (2)` is added instead. If you discard a session in the review window, its files are deleted.
+
+If PeekDock quits during a capture (it asks for confirmation first), the unfinished session is kept and offered for review the next time you launch it.
 
 ## Privacy
 
@@ -115,10 +117,10 @@ PeekDockはZoomウィンドウを監視し、スライドが切り替わるた�
 
 1. **PeekDockを起動** — ノッチに目のアニメーションが表示されます
 2. **Zoom会議に参加** — 目が*フォーカス*状態に切り替わります
-3. **ノッチのキャプチャをクリック** — Zoomウィンドウ上でスライド領域をドラッグ → `Enter` で確定（`Esc` でキャンセル）
-4. **あとは待つだけ** — 切り替わりを自動検知。ノッチに枚数が表示されます
-5. **終了時にStop** — レビュー画面が自動で開きます
-6. **選別してエクスポート** — クリックで選択、ドラッグで並べ替え、PNG / PDF で保存
+3. **ノッチのキャプチャをクリック** — Zoomウィンドウのスナップショット上に16:9の範囲があらかじめ表示されます。範囲の外をドラッグすると新しく描き直し、内側のドラッグで移動、四隅のドラッグでサイズ変更 → `Enter` で確定（`Esc` でキャンセル）
+4. **あとは待つだけ** — スライドが切り替わって表示が落ち着いたら自動で保存（トランジションやアニメーションの途中は保存しません）。ノッチに枚数が表示されます
+5. **終了時にStop** — 会議からの退出やZoomの終了でも自動的に終了し、レビュー画面が開きます
+6. **選別してエクスポート** — クリックでプレビュー、チェックボックス（または `Space`）で書き出し対象を切り替え、ドラッグで並べ替え、PNG / PDF で保存。書き出しに失敗した場合は画面が開いたままなので再試行できます
 
 ### キーボードショートカット
 
@@ -126,13 +128,15 @@ PeekDockはZoomウィンドウを監視し、スライドが切り替わるた�
 |------|------|
 | 領域確定 | `Enter` |
 | 領域キャンセル | `Esc` |
-| レビューで選択切替 | `Space` |
+| レビューで書き出し対象を切替 | `Space` |
 | レビューでスライド移動 | 矢印キー |
 | 終了 | `⌘Q` |
 
 ## スライドの保存場所
 
-セッション中は `~/Documents/PeekDock/` に保存されます。レビュー画面でエクスポートすると指定した場所に書き出されます。レビュー画面で破棄したセッションのファイルは削除されます。
+セッション中は `~/Library/Application Support/PeekDock/sessions/` に保存されます。レビュー画面でエクスポートすると指定した場所（前回の保存先を記憶。初期値は `~/Downloads`）に書き出され、一時ファイルは削除されます。既存のファイルは上書きせず、` (2)` のような番号を付けて保存します。レビュー画面で破棄したセッションのファイルは削除されます。
+
+キャプチャ中にPeekDockを終了した場合（終了前に確認があります）、そのセッションは保持され、次回起動時にレビューするか選べます。
 
 ## プライバシー
 
@@ -149,6 +153,8 @@ brew install xcodegen
 xcodegen
 open PeekDock.xcodeproj
 ```
+
+Run the unit tests with `xcodebuild -project PeekDock.xcodeproj -scheme PeekDock -destination 'platform=macOS' test` (CI runs the same on every pull request).
 
 Built with SwiftUI, AppKit, ScreenCaptureKit, and CoreImage. Targets macOS 15.0+, Swift 5.9+.
 

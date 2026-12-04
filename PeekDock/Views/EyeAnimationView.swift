@@ -10,7 +10,6 @@ struct EyeAnimationView: View {
     let state: EyeState
 
     @State private var pupilOffset: CGSize = .zero
-    @State private var animationID = UUID()
 
     private let eyeWidth: CGFloat = 16
     private let pupilSize: CGFloat = 7
@@ -24,8 +23,9 @@ struct EyeAnimationView: View {
             singleEye
             singleEye
         }
-        .onAppear { scheduleAnimation() }
-        .onChange(of: state) { _, _ in scheduleAnimation() }
+        // Restarted whenever `state` changes and cancelled when the view goes away
+        // (e.g. when the notch panel is closed), so no loop outlives the view.
+        .task(id: state) { await animationLoop(for: state) }
     }
 
     private var singleEye: some View {
@@ -43,60 +43,18 @@ struct EyeAnimationView: View {
         .animation(.easeInOut(duration: 0.5), value: pupilOffset)
     }
 
-    private func scheduleAnimation() {
-        // Cancel any pending loop by changing the ID
-        animationID = UUID()
-        let currentID = animationID
-
-        switch state {
-        case .idle:
-            idleLoop(id: currentID)
-        case .focused:
-            focusedLoop(id: currentID)
-        case .active:
-            activeLoop(id: currentID)
+    private func animationLoop(for state: EyeState) async {
+        let (range, interval): (CGSize, Duration) = switch state {
+        case .idle: (CGSize(width: 5, height: 5), .milliseconds(600))     // キョロキョロ
+        case .focused: (CGSize(width: 3, height: 2), .seconds(1))
+        case .active: (CGSize(width: 2, height: 1), .seconds(2))
         }
-    }
-
-    private func idleLoop(id: UUID) {
-        guard animationID == id else { return }
-
-        // Update immediately for first animation
-        pupilOffset = CGSize(
-            width: CGFloat.random(in: -5...5),
-            height: CGFloat.random(in: -5...5)
-        )
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
-            idleLoop(id: id)
-        }
-    }
-
-    private func focusedLoop(id: UUID) {
-        guard animationID == id else { return }
-
-        // Update immediately for first animation
-        pupilOffset = CGSize(
-            width: CGFloat.random(in: -3...3),
-            height: CGFloat.random(in: -2...2)
-        )
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
-            focusedLoop(id: id)
-        }
-    }
-
-    private func activeLoop(id: UUID) {
-        guard animationID == id else { return }
-
-        // Update immediately for first animation
-        pupilOffset = CGSize(
-            width: CGFloat.random(in: -2...2),
-            height: CGFloat.random(in: -1...1)
-        )
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
-            activeLoop(id: id)
+        while !Task.isCancelled {
+            pupilOffset = CGSize(
+                width: CGFloat.random(in: -range.width...range.width),
+                height: CGFloat.random(in: -range.height...range.height)
+            )
+            try? await Task.sleep(for: interval)
         }
     }
 }
