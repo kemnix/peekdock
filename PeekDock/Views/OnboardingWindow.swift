@@ -13,9 +13,11 @@ final class OnboardingWindowController {
             return
         }
 
-        let rootView = OnboardingView(startStep: startStep) { [weak self] in
-            self?.finish()
-        }
+        let rootView = OnboardingView(
+            startStep: startStep,
+            onFinish: { [weak self] in self?.finish() },
+            onClose: { [weak self] in self?.close() }
+        )
         .environment(LocalizationManager.shared)
 
         let hostingView = NSHostingView(rootView: rootView)
@@ -23,10 +25,16 @@ final class OnboardingWindowController {
         let windowWidth: CGFloat = 560
         let windowHeight: CGFloat = 420
 
-        guard let screen = NSScreen.main else { return }
+        // Center on the screen under the mouse pointer (NSScreen.main follows the key window,
+        // which is unrelated for a menu-bar app that has just launched).
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
         let rect = NSRect(
-            x: screen.frame.midX - windowWidth / 2,
-            y: screen.frame.midY - windowHeight / 2,
+            x: visible.midX - windowWidth / 2,
+            y: visible.midY - windowHeight / 2,
             width: windowWidth,
             height: windowHeight
         )
@@ -37,6 +45,7 @@ final class OnboardingWindowController {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = hostingView
         window.backgroundColor = .clear
         window.isOpaque = false
@@ -56,6 +65,7 @@ final class OnboardingWindowController {
         onFinish?()
     }
 
+    /// Hides the onboarding without marking it finished; it is shown again on next launch.
     func close() {
         window?.orderOut(nil)
         window = nil
