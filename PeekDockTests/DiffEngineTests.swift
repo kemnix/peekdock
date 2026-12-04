@@ -381,6 +381,20 @@ final class DiffEngineTests: XCTestCase {
         }
     }
 
+    /// A burst of distinct one-tick flips long enough (8 s) for the text area to be masked as sustained motion,
+    /// which also removed B's picture: a flip frame may be saved mid-burst (the masked rest differs from B), but
+    /// it must not hide the landed slide F, nor the next text-only slide G.
+    func testLongFlipBurstThatChangedRestOfSlideDoesNotHideLaterSlides() {
+        var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(1) + sigPicture), nil, nil, nil]
+        ticks += (0..<16).map { sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: UInt8(40 + ($0 % 2) * 120 + $0))]) }
+        ticks += [sig(sigTitle + body(7))] + Array(repeating: nil, count: 5)    // F at 20
+        ticks += [sig(sigTitle + body(0))] + Array(repeating: nil, count: 5)    // G at 26
+        let saved = savedIndices(signatures: ticks)
+        XCTAssertEqual(saved.first, 2)
+        XCTAssertEqual(Array(saved.suffix(2)), [22, 28], "F and G must both be saved, got \(saved)")
+        XCTAssertLessThanOrEqual(saved.count, 4, "At most one flip frame may be saved, got \(saved)")
+    }
+
     /// A short build animation (a bullet fading in over 4 ticks) on a new slide: the slide is saved once, with
     /// the bullet fully drawn, not half-way through the fade.
     func testBuildAnimationIsSavedWhenFinished() {
@@ -433,9 +447,11 @@ final class DiffEngineTests: XCTestCase {
         XCTAssertFalse(engine.finalizePending())
     }
 
-    /// A small tile still animating when capture stops does not add a near-duplicate of the saved slide.
+    /// A small tile still animating when capture stops does not add a near-duplicate of the saved slide, even
+    /// though its last frame (a tile image never seen before) differs from the saved one.
     func testFinalizeIgnoresTileStillAnimating() {
-        let ticks: [DiffEngine.Signature?] = (0..<20).map { sig(sigTitle + body(0) + sigTile($0.isMultiple(of: 2) ? 0 : 150)) }
+        var ticks: [DiffEngine.Signature?] = (0..<19).map { sig(sigTitle + body(0) + sigTile($0.isMultiple(of: 2) ? 0 : 150)) }
+        ticks.append(sig(sigTitle + body(0) + sigTile(80)))
         XCTAssertEqual(savedIndices(signatures: ticks).count, 1)
         XCTAssertFalse(engine.finalizePending())
     }

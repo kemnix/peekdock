@@ -45,9 +45,10 @@ private let logger = Logger(subsystem: "dev.kemnix.peekdock", category: "DiffEng
 ///    `duplicateLookback` slides saved before it (going back to a previous slide) is not saved again; the
 ///    baseline just moves to it.
 ///
-/// A saved slide remembers the blocks that were masked when it was saved (their content was arbitrary video),
-/// and comparisons against that slide ignore those blocks, so a tile that stops on a different frame does not
-/// re-save the slide. A size change (window resize) compares by resampling the saved slide to the new size.
+/// A saved slide remembers the blocks that were masked when it was saved (their content was arbitrary video)
+/// if they form a small region (≤ `smallDynamicFraction`), and comparisons against that slide ignore those
+/// blocks, so a tile that stops on a different frame does not re-save the slide. A large mask is not
+/// remembered: it may have been a long flip burst, and remembering it could hide every later slide. A size change (window resize) compares by resampling the saved slide to the new size.
 final class DiffEngine {
     struct Signature {
         let width: Int
@@ -151,16 +152,16 @@ final class DiffEngine {
     func finalizePending() -> Bool {
         guard let current = previous, ticksSinceReset >= 1 else { return false }
         var mask = dynamicMask()
+        // Also ignore a small region that was moving recently (a video tile that is paused, or resumed just now).
+        if let recent = recentlyMovingSmallRegion() {
+            mask = zip(mask, recent).map { $0 || $1 }
+        }
         var lastChanged = 0
         for (index, history) in blockHistory.enumerated() where history & 1 != 0 {
             if !mask[index] { return false }
             lastChanged += 1
         }
         if Double(lastChanged) > Double(blockHistory.count) * finalizeMaxChangeFraction { return false }
-        // Also ignore a small region that was moving recently (a video tile that happens to be paused).
-        if let recent = recentlyMovingSmallRegion() {
-            mask = zip(mask, recent).map { $0 || $1 }
-        }
 
         if let baseline, !differs(baseline, current, mask: mask, applyRecordedMask: false) { return false }
         if duplicateLookback > 0, recentSaved.suffix(duplicateLookback + 1).contains(where: {
@@ -256,7 +257,11 @@ final class DiffEngine {
     }
 
     private func commitSave(_ signature: Signature, mask: [Bool]) {
-        let slide = SavedSlide(signature: signature, ignoredBlocks: mask)
+        // Only a small mask (a tile, a GIF) is remembered. A large one may have been a long burst of flips over
+        // the text area rather than video; remembering it would hide every later slide that differs only there.
+        let masked = mask.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let isSmall = Double(masked) <= Double(mask.count) * smallDynamicFraction
+        let slide = SavedSlide(signature: signature, ignoredBlocks: isSmall ? mask : [])
         baseline = slide
         recentSaved.append(slide)
         if recentSaved.count > duplicateLookback + 1 {
