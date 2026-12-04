@@ -314,6 +314,20 @@ struct NotchUnifiedView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
+                if needsPermission {
+                    // Capture can't work without Screen Recording permission: offer the fix instead of a dead button.
+                    Button(action: Self.openScreenRecordingSettings) {
+                        Text(l10n.t("notch.grantPermission"))
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.8))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(l10n.t("notch.grantPermission.help"))
+                } else {
                 Button(action: onToggleCapture) {
                     Text(buttonLabel)
                         .font(.system(size: 9, weight: .semibold))
@@ -326,6 +340,7 @@ struct NotchUnifiedView: View {
                 .buttonStyle(.plain)
                 .disabled(!isButtonEnabled)
                 .opacity(isButtonEnabled ? 1.0 : 0.4)
+                }
 
                 if !appState.isCapturing {
                     Button(action: {
@@ -358,6 +373,19 @@ struct NotchUnifiedView: View {
         if appState.isCapturing { return .red.opacity(0.8) }
         if appState.isInMeeting { return .green.opacity(0.8) }
         return .gray.opacity(0.8)
+    }
+
+    /// Not capturing and Screen Recording permission is missing.
+    private var needsPermission: Bool {
+        !appState.hasScreenCapturePermission && !appState.isCapturing && !appState.isFinishingCapture
+    }
+
+    private static func openScreenRecordingSettings() {
+        // Registers the app in the Screen Recording list (and shows the system prompt the first time).
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private var isButtonEnabled: Bool {

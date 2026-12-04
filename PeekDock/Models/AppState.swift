@@ -26,6 +26,8 @@ final class AppState {
         if isFinishingCapture { return .finishingCapture }
         if isSelectingRegion { return .selectArea }
         if isCapturing { return .capturing }
+        // Without Screen Recording permission nothing can be captured; say so instead of "Zoom Active".
+        if !hasScreenCapturePermission { return .permissionRequired }
         return isZoomRunning ? .zoomActive : .waitingForZoom
     }
 
