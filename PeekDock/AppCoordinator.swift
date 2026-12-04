@@ -257,7 +257,7 @@ final class AppCoordinator {
 
     private func export(options: ReviewExportOptions, sessionDirectory: URL) async throws {
         do {
-            try await Task.detached(priority: .userInitiated) {
+            _ = try await Task.detached(priority: .userInitiated) {
                 try PdfExporter.export(slides: options.slides, format: options.format, destination: options.destination)
             }.value
             appState.notice = .exportCompleted
