@@ -176,6 +176,9 @@ final class CaptureSession {
     /// Also notices when the captured window no longer exists (the meeting was left) and reports it through
     /// `onWindowClosed`, instead of relying only on ScreenCaptureKit stopping the stream.
     private func monitorWindowSize() async {
+        // A single "gone" can be a transient glitch in the window list (e.g. while Zoom recreates its window);
+        // only two consecutive polls without the window end the capture. Local, so every capture starts at 0.
+        var consecutiveGone = 0
         while !Task.isCancelled {
             try? await Task.sleep(for: Self.resizeCheckInterval)
             guard !Task.isCancelled, isStreamRunning, let stream else { continue }
@@ -186,13 +189,19 @@ final class CaptureSession {
 
             switch Self.windowPresence(of: windowID, in: content?.windows.map(\.windowID)) {
             case .unknown:
+                consecutiveGone = 0
                 continue
             case .gone:
+                consecutiveGone += 1
+                guard consecutiveGone >= 2 else {
+                    logger.debug("Captured window \(self.windowID) missing from the window list; checking again")
+                    continue
+                }
                 logger.info("Captured window \(self.windowID) no longer exists; stopping capture")
                 onWindowClosed()
                 return
             case .present:
-                break
+                consecutiveGone = 0
             }
 
             guard let window = content?.windows.first(where: { $0.windowID == windowID }),

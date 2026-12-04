@@ -64,7 +64,8 @@ final class CapturePipeline: @unchecked Sendable {
 
     /// Stops accepting frames, waits for work already queued (pending saves) and ends the session.
     /// If the latest frame has not settled yet but differs from the last saved slide, it is saved first, so
-    /// a slide shown just before stopping is not lost. Call after the stream has stopped. Returns nil if the
+    /// a slide shown just before stopping is not lost; a frame caught mid-transition (a fade frame, live
+    /// full-window video) is not (see `DiffEngine.finalizePending()`). Call after the stream has stopped. Returns nil if the
     /// session never started.
     func finish() async -> CaptureSessionResult? {
         await withCheckedContinuation { continuation in

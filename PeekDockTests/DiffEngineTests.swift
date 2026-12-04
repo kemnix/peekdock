@@ -264,8 +264,9 @@ final class DiffEngineTests: XCTestCase {
         }
         ticks += [sig(sigTitle + body(0) + sigTile(80))] + Array(repeating: nil, count: 20)
         XCTAssertEqual(savedIndices(signatures: ticks).count, 1)
-        // finalizePending() compares every block (no mask at all), so the stopped tile counts as a difference:
-        // one near-duplicate at stop is the accepted cost of never losing the last slide.
+        // finalizePending() ignores neither the saved slide's recorded tile mask nor the (by now decayed)
+        // dynamic mask, so the stopped tile counts as a difference: one near-duplicate at stop is the accepted
+        // cost of never losing the last slide.
         XCTAssertTrue(engine.finalizePending())
         XCTAssertFalse(engine.finalizePending())
     }
@@ -321,6 +322,130 @@ final class DiffEngineTests: XCTestCase {
 
     func testFinalizeSkipsUnsettledRevisitOfSavedSlide() {
         XCTAssertEqual(savedIndices(settle(slideA) + settle(slideB) + [.frame(slideA)]), [2, 5])
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    // MARK: - Second review (R1–R5)
+
+    /// Deterministic noise (a playing video) over `rect` on top of `base`.
+    private var noiseState: UInt64 = 12345
+    private func withNoise(_ base: [Fill], x0: Int, y0: Int, x1: Int, y1: Int) -> DiffEngine.Signature {
+        let s = sig(base)
+        var p = s.pixels
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                noiseState = noiseState &* 6364136223846793005 &+ 1442695040888963407
+                p[y * 256 + x] = UInt8(truncatingIfNeeded: noiseState >> 56)
+            }
+        }
+        return DiffEngine.Signature(width: 256, height: 144, pixels: p)
+    }
+
+    /// R1: a video covering ~40 % of the frame must not keep its slide from being saved while it plays.
+    func testSlideWithLargePlayingVideoIsSavedWhileVideoPlays() {
+        var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil]
+        ticks += (0..<30).map { _ in withNoise(sigTitle, x0: 96, y0: 32, x1: 256, y1: 128) }  // V at 4–33
+        ticks += [sig(sigTitle + body(2))] + Array(repeating: nil, count: 6)                  // W at 34
+        let saved = savedIndices(signatures: ticks)
+        XCTAssertEqual(saved.count, 3, "Expected A, V and W, got \(saved)")
+        XCTAssertEqual(saved.first, 2)
+        XCTAssertTrue((4..<34).contains(saved.dropFirst().first ?? -1), "V must be saved while it plays, got \(saved)")
+        XCTAssertEqual(saved.last, 36)
+        // W settled and was saved; nothing left for the stop.
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// R2: a slide with a small GIF (2 × 2 blocks) shown for 4 s must be saved.
+    func testSlideWithSmallAnimationShownFourSecondsIsSaved() {
+        var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil]
+        ticks += (0..<8).map { sig(sigTitle + body(1) + [(x0: 224, y0: 112, x1: 256, y1: 144, v: $0.isMultiple(of: 2) ? 0 : 200)]) }
+        ticks += [sig(sigTitle + body(2))] + Array(repeating: nil, count: 6)                  // H at 12
+        let saved = savedIndices(signatures: ticks)
+        XCTAssertEqual(saved.count, 3, "Expected A, the GIF slide and H, got \(saved)")
+        XCTAssertTrue((4...11).contains(saved.dropFirst().first ?? -1), "GIF slide must be saved while shown, got \(saved)")
+        XCTAssertEqual(saved.last, 14)
+    }
+
+    /// R3: after a long burst of distinct one-tick flips over the text area, the landed slide F, shown for
+    /// 2.5 s before the presenter moves on, must be saved even though it differs from the last saved slide only
+    /// where the flips were changing.
+    func testSlideLandedAfterLongFlipBurstIsSavedBeforePresenterMovesOn() {
+        for shown in [5, 6] {
+            engine.reset()
+            var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil]
+            ticks += (0..<12).map { sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: UInt8(40 + ($0 % 2) * 120 + $0))]) }
+            ticks += [sig(sigTitle + body(7))] + Array(repeating: nil, count: shown - 1)      // F at 16
+            ticks += [sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: 180)])] + Array(repeating: nil, count: 10)
+            // A (2), F after settling (18), G (16 + shown + 2). No flip frame is saved.
+            XCTAssertEqual(savedIndices(signatures: ticks), [2, 18, 18 + shown], "F shown \(shown) ticks")
+        }
+    }
+
+    /// A short build animation (a bullet fading in over 4 ticks) on a new slide: the slide is saved once, with
+    /// the bullet fully drawn, not half-way through the fade.
+    func testBuildAnimationIsSavedWhenFinished() {
+        var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil, sig(sigTitle + body(2))]
+        ticks += [200, 140, 80, 0].map { sig(sigTitle + body(2) + [(x0: 0, y0: 112, x1: 96, y1: 128, v: UInt8($0))]) }
+        ticks += Array(repeating: nil, count: 6)
+        // The last fade step is at 8; it must be the saved frame (saved at 8 or later), and only once.
+        let saved = savedIndices(signatures: ticks)
+        XCTAssertEqual(saved.count, 2, "got \(saved)")
+        XCTAssertGreaterThanOrEqual(saved.last ?? 0, 8)
+    }
+
+    /// A video tile that pauses for a moment (≈ 1.5 s) must not re-save the slide on every pause, also when the
+    /// slide was saved before the tile started playing.
+    func testPausingVideoTileDoesNotRepeatSaves() {
+        let base = sigTitle + body(0)
+        var ticks: [DiffEngine.Signature?] = [sig(base + sigTile(60)), nil, nil, nil, nil, nil]
+        var level = 0
+        for i in 0..<90 {
+            if i % 9 < 6 {
+                level = (level + 1) % 4
+                ticks.append(sig(base + sigTile(UInt8(20 + level * 60))))
+            } else {
+                ticks.append(nil)
+            }
+        }
+        XCTAssertEqual(savedIndices(signatures: ticks), [2])
+        // Stopping while the tile is paused does not add a near-duplicate either.
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// R5: stopping right on a mid-fade frame does not save it.
+    func testFinalizeSkipsMidFadeFrame() {
+        XCTAssertEqual(savedIndices(settle(slideA) + [.frame(TestImages.blend(slideA, slideB, fraction: 0.5))]), [2])
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// R5, signatures: the fade frame changes only the text area (< 25 % of the blocks) and still is skipped.
+    func testFinalizeSkipsFrameThatArrivedOnLastTick() {
+        let ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, sig(sigTitle + [(x0: 0, y0: 32, x1: 128, y1: 96, v: 128)])]
+        XCTAssertEqual(savedIndices(signatures: ticks), [2])
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// R5: after screen sharing ended the window shows live speaker video; stopping then saves nothing.
+    func testFinalizeSkipsLiveVideoAfterSharingEnded() {
+        var ticks: [DiffEngine.Signature?] = [sig(sigTitle + body(0)), nil, nil, nil]
+        ticks += (0..<20).map { _ in withNoise([], x0: 0, y0: 0, x1: 256, y1: 144) }
+        XCTAssertEqual(savedIndices(signatures: ticks), [2])
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// A small tile still animating when capture stops does not add a near-duplicate of the saved slide.
+    func testFinalizeIgnoresTileStillAnimating() {
+        let ticks: [DiffEngine.Signature?] = (0..<20).map { sig(sigTitle + body(0) + sigTile($0.isMultiple(of: 2) ? 0 : 150)) }
+        XCTAssertEqual(savedIndices(signatures: ticks).count, 1)
+        XCTAssertFalse(engine.finalizePending())
+    }
+
+    /// A slide with a tile still animating, shown too briefly to settle, is saved at stop.
+    func testFinalizeSavesUnsettledSlideWithAnimatingTile() {
+        var ticks: [DiffEngine.Signature?] = (0..<12).map { sig(sigTitle + body(0) + sigTile($0.isMultiple(of: 2) ? 0 : 150)) }
+        ticks += (0..<3).map { sig(sigTitle + body(1) + sigTile($0.isMultiple(of: 2) ? 150 : 0)) }
+        XCTAssertEqual(savedIndices(signatures: ticks).count, 1)
+        XCTAssertTrue(engine.finalizePending())
         XCTAssertFalse(engine.finalizePending())
     }
 

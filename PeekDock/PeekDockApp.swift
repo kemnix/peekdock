@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let coordinator = AppCoordinator()
     private let notchWindow = NotchWindowController()
     private let onboardingWindow = OnboardingWindowController()
+    /// Set when `applicationShouldTerminate` returned `.terminateLater`; the reply is still to come.
+    private var isTerminationPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Unit tests are hosted in the app; don't start monitoring or show any windows for them.
@@ -59,6 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// lets that work finish (stopping a running capture through the normal stop path) before quitting.
     /// Captured sessions are offered for review on the next launch; no review window opens while quitting.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A quit is already confirmed and its task will call `reply(toApplicationShouldTerminate: true)` exactly
+        // once. Another quit request meanwhile (⌘Q again, logout) must not start a second task or a second reply,
+        // and must not cancel: `.terminateCancel` could clear AppKit's pending-termination state so the first
+        // task's reply would no longer end the app. `.terminateLater` just keeps waiting for that one reply.
+        // `.terminateNow` would also be wrong: it would quit before the capture stopped / the export finished.
+        if isTerminationPending || coordinator.isTerminating {
+            return .terminateLater
+        }
         guard let blocker = coordinator.quitBlocker else { return .terminateNow }
 
         let prefix: String
@@ -83,6 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
 
+        // Set synchronously: the task below only marks the coordinator as terminating once it runs.
+        isTerminationPending = true
         Task { [coordinator] in
             await coordinator.prepareForTermination()
             NSApp.reply(toApplicationShouldTerminate: true)
