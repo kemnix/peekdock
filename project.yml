@@ -39,4 +39,18 @@ targets:
       SWIFT_VERSION: "5.9"
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     scheme:
-      testTargets: []
+      testTargets:
+        - PeekDockTests
+
+  PeekDockTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - PeekDockTests
+    dependencies:
+      - target: PeekDock
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: dev.kemnix.peekdock.tests
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      SWIFT_VERSION: "5.9"
